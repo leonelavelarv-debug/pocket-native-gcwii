@@ -1,6 +1,6 @@
 # Plan por fases
 
-Estado real de la versión 0.1.0: la base de CPU, memoria, GPU y disco está
+Estado real de la versión 0.2.0: la base de CPU, memoria, GPU y disco está
 escrita y probada en la PC; **todavía no se ha arrancado un juego comercial**.
 Las fases siguientes están ordenadas por lo que más bloquea.
 
@@ -16,25 +16,34 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] kit: DolRecomp → Docker ARM64 → carpeta de PortMaster
 - [x] pruebas: 6 conjuntos en ctest, 1500 shaders validados con glslang
 
-## Fase 2 — primer juego de GameCube en pantalla
+## Fase 1.5 — Wii y Skyward Sword (0.2.0, esta entrega)
+
+- [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
+- [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
+- [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] Wiimote + Nunchuk + MotionPlus sintéticos con el mando de la RG35XX H (KPADReadEx, WPADProbe)
+- [x] buscador de funciones para DOLs sin símbolos (firmas de Dolphin + desplazamiento contra SOUE01)
+- [x] perfil y controles de SOUP01
+- [ ] **primera prueba en la consola** con tu SOUP01
+
+## Fase 2 — primer juego en pantalla
 
 - [ ] probar en la consola con un juego sencillo de GC y corregir lo que salga en `log.txt`
 - [ ] saltar bucles ociosos (`OSIdle`/espera de VI): ahorra CPU y batería
 - [ ] mipmaps y LOD; TEV indirecto (agua, distorsión); logic ops aproximadas
 - [ ] copias del EFB a RAM bajo demanda (`efb_copy_to_ram` en el perfil)
 - [ ] UBO en anillo con `glBindBufferRange` en vez de `glBufferData` por cambio
-- [ ] carga de REL (muchos juegos de GC y casi todos los de Wii los usan)
 
 ## Fase 3 — audio
 
 - [ ] HLE del microcódigo AX (mezcla de voces, ADPCM, resampleo) con NEON
 - [ ] streaming de audio del disco (DTK) para juegos que lo usan
 
-## Fase 4 — Wii
+## Fase 4 — Wii completo
 
-- [ ] HLE de IOS por IPC: /dev/di, /dev/fs (NAND virtual), /dev/es, /dev/stm
-- [ ] Wiimote + Nunchuk por WPAD mapeado al mando (stick = Nunchuk, gatillos)
-- [ ] MEM2, Hollywood GPIO, interrupciones IPC
+- [ ] puntero con giroscopio de la consola (si el CFW lo expone) en vez del stick
+- [ ] Classic Controller para juegos que lo admiten
+- [ ] WPAD a nivel de Bluetooth HCI (sin ganchos por juego)
 
 ## Fase 5 — más velocidad
 

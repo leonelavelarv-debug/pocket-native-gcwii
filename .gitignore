@@ -10,3 +10,6 @@ third_party/DolRecomp/
 *.dol
 *.rel
 titles/*/misses.txt
+third_party/totaldb.dsy
+third_party/dolphin-sys/
+__pycache__/

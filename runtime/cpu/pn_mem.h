@@ -87,6 +87,9 @@ extern PnMemInfo pn_mem;
 /* Reserva y mapea todo. Devuelve 0 si salió bien. */
 int pn_mem_init(PnConsole console);
 void pn_mem_shutdown(void);
+/* Mapea memoria extra (sin reservar RAM real hasta que se toque) en una
+ * zona física libre: la usan los RELs en dirección fija (0x04000000+). */
+int pn_mem_map_extra(uint32_t phys, uint32_t size);
 /* Puntero del anfitrión para una dirección del invitado (sin comprobar). */
 PN_INLINE uint8_t* pn_host(uint32_t ea) { return PN_BASE + (ea & PN_CANON_MASK); }
 

@@ -114,6 +114,15 @@ int pn_mem_init(PnConsole console) {
     return 0;
 }
 
+int pn_mem_map_extra(uint32_t phys, uint32_t size) {
+    phys &= PN_CANON_MASK;
+    if (!reservation || (uint64_t)phys + size > 0x40000000ull) return -1;
+    size = (size + (uint32_t)page_size - 1) & ~((uint32_t)page_size - 1);
+    void* want = PN_BASE + phys;
+    void* got = mmap(want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+    return got == want ? 0 : -1;
+}
+
 void pn_mem_shutdown(void) {
     if (reservation) munmap(reservation, PN_SPAN);
     reservation = NULL;

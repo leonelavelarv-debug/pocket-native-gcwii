@@ -1,0 +1,456 @@
+/* ios.c — IOS de Wii en alto nivel (HLE) por la interfaz IPC de Hollywood.
+ *
+ * Pocket Native GC/Wii — GPL-3.0-or-later.
+ * Protocolo de IPC, dispositivos y formatos según WiiBrew (documentación
+ * pública: "IOS", "/dev/di", "/dev/fs", "/dev/es", "SYSCONF", "setting.txt").
+ *
+ * En la Wii real, el PowerPC no toca el disco, la NAND ni el Bluetooth: le
+ * pide todo a IOS (un núcleo ARM aparte) escribiendo la dirección de una
+ * petición en HW_IPC_PPCMSG. Aquí esas peticiones se atienden en C, en el
+ * mismo hilo del CPU, sin ARM ni cifrado:
+ *   /dev/di   lecturas de la partición de juego ya extraída (sin AES)
+ *   /dev/fs   + rutas de NAND -> carpeta nand/ del juego (partidas)
+ *   /dev/es   ID del título y poco más
+ *   /dev/stm  eventos de energía (eventhook nunca responde, como en la consola)
+ *   Bluetooth acepta y nunca responde: los mandos van por los ganchos de KPAD
+ */
+#define _GNU_SOURCE
+#include "ios.h"
+#include "../cpu/pn_mem.h"
+#include "../hw/hw.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* ---- memoria del invitado ------------------------------------------------- */
+static uint32_t R32(uint32_t a) { const uint8_t* p = pn_host(a); return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+static void W32(uint32_t a, uint32_t v) { uint8_t* p = pn_host(a); p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+static void W64(uint32_t a, uint64_t v) { W32(a, (uint32_t)(v >> 32)); W32(a + 4, (uint32_t)v); }
+static void guest_str(uint32_t a, char* out, size_t cap) {
+    size_t i = 0;
+    for (; i + 1 < cap; i++) { out[i] = (char)*pn_host(a + (uint32_t)i); if (!out[i]) break; }
+    out[i] = 0;
+}
+
+/* ---- registros de Hollywood ------------------------------------------------- */
+enum { X1 = 1, Y2 = 2, Y1 = 4, X2 = 8, IY1 = 0x10, IY2 = 0x20 };
+#define IRQ_IPC 0x40000000u
+static uint32_t ppcmsg, armmsg, ctrl, irq_flag, irq_mask;
+static uint32_t hw_regs[0x100];
+
+static char nand[1024];
+static char game_id[8];
+static int lang;
+
+/* respuestas pendientes (dirección de la petición) */
+#define QCAP 64
+static uint32_t replies[QCAP];
+static int q_head, q_count;
+static int reply_in_flight;
+
+static void update_irq(void) {
+    if (irq_flag & irq_mask & IRQ_IPC) hw_raise(PI_INT_WII_IPC);
+    else hw_lower(PI_INT_WII_IPC);
+}
+static void ipc_interrupt(void) { irq_flag |= IRQ_IPC; update_irq(); }
+int ios_irq_pending(void) { return (irq_flag & irq_mask & IRQ_IPC) != 0; }
+
+/* ---- descriptores -------------------------------------------------------------- */
+enum { D_FREE, D_DI, D_FS, D_ES, D_STM_IMM, D_STM_EVT, D_NULL_HOLD, D_FILE };
+typedef struct Fd { int kind; FILE* f; char host[1200]; long size; } Fd;
+static Fd fds[32];
+
+static int new_fd(int kind) {
+    for (int i = 0; i < 32; i++) if (fds[i].kind == D_FREE) { memset(&fds[i], 0, sizeof fds[i]); fds[i].kind = kind; return i; }
+    return -22; /* IPC_EMAX */
+}
+
+static int nand_path(const char* guest, char* host, size_t cap) {
+    if (guest[0] != '/' || strstr(guest, "..")) return -1;
+    snprintf(host, cap, "%s%s", nand, guest);
+    return 0;
+}
+static void mkdirs_for(const char* file) {
+    char tmp[1200];
+    snprintf(tmp, sizeof tmp, "%s", file);
+    for (char* p = tmp + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
+}
+
+/* ---- SYSCONF y setting.txt -------------------------------------------------------- */
+typedef struct { const char* name; int type; uint32_t value; unsigned len; } Item;
+unsigned ios_build_sysconf(uint8_t* out, int language) {
+    /* tipos: 1 arreglo grande, 2 arreglo chico, 3 byte, 4 short, 5 long, 7 bool */
+    const Item items[] = {
+        {"IPL.LNG", 3, (uint32_t)language, 0}, {"IPL.AR", 3, 0, 0}, {"IPL.PGS", 3, 0, 0},
+        {"IPL.E60", 3, 1, 0}, {"IPL.SND", 3, 1, 0}, {"IPL.SSV", 3, 0, 0}, {"IPL.CB", 5, 0, 0},
+        {"IPL.CD", 7, 1, 0}, {"IPL.EULA", 7, 1, 0}, {"IPL.UPT", 3, 2, 0}, {"IPL.DH", 3, 0, 0},
+        {"IPL.INC", 3, 8, 0}, {"IPL.FRC", 5, 0x28, 0}, {"IPL.IDL", 2, 0, 2}, {"IPL.NIK", 2, 0, 0x16},
+        {"IPL.SADR", 1, 0, 0x1007}, {"IPL.PC", 2, 0, 0x4A},
+        {"BT.SENS", 5, 3, 0}, {"BT.BAR", 3, 0, 0}, {"BT.SPKV", 3, 0x58, 0}, {"BT.MOT", 3, 1, 0},
+        {"BT.DINF", 1, 0, 0x461}, {"BT.CDIF", 1, 0, 0x205},
+        {"DEV.BTM", 3, 0, 0}, {"DEV.VIM", 3, 0, 0}, {"DEV.CTC", 3, 0, 0}, {"DEV.DSM", 3, 0, 0},
+        {"NET.CTPC", 5, 0, 0}, {"NET.WCFG", 5, 1, 0},
+    };
+    const unsigned n = sizeof items / sizeof items[0];
+    memset(out, 0, 0x4000);
+    memcpy(out, "SCv0", 4);
+    out[4] = (uint8_t)(n >> 8); out[5] = (uint8_t)n;
+    unsigned pos = 6 + 2 * (n + 1);
+    for (unsigned i = 0; i < n; i++) {
+        out[6 + 2 * i] = (uint8_t)(pos >> 8); out[7 + 2 * i] = (uint8_t)pos;
+        const Item* it = &items[i];
+        unsigned nl = (unsigned)strlen(it->name);
+        out[pos++] = (uint8_t)((it->type << 5) | (nl - 1));
+        memcpy(out + pos, it->name, nl);
+        pos += nl;
+        switch (it->type) {
+        case 1: out[pos++] = (uint8_t)((it->len - 1) >> 8); out[pos++] = (uint8_t)(it->len - 1);
+            if (!strcmp(it->name, "IPL.SADR")) out[pos] = 110; /* España */
+            pos += it->len; out[pos++] = 0; break;
+        case 2: out[pos++] = (uint8_t)(it->len - 1); pos += it->len; out[pos++] = 0; break;
+        case 3: case 7: out[pos++] = (uint8_t)it->value; break;
+        case 4: out[pos++] = (uint8_t)(it->value >> 8); out[pos++] = (uint8_t)it->value; break;
+        default: for (int s = 24; s >= 0; s -= 8) out[pos++] = (uint8_t)(it->value >> s); break;
+        }
+    }
+    out[6 + 2 * n] = (uint8_t)(pos >> 8); out[7 + 2 * n] = (uint8_t)pos;
+    memcpy(out + 0x3FFC, "SCed", 4);
+    return 0x4000;
+}
+
+static void write_if_missing(const char* guest, const void* data, size_t size) {
+    char host[1200];
+    if (nand_path(guest, host, sizeof host)) return;
+    struct stat st;
+    if (stat(host, &st) == 0) return;
+    mkdirs_for(host);
+    FILE* f = fopen(host, "wb");
+    if (f) { fwrite(data, 1, size, f); fclose(f); }
+}
+
+static void make_default_nand(void) {
+    static uint8_t sc[0x4000];
+    ios_build_sysconf(sc, lang);
+    write_if_missing("/shared2/sys/SYSCONF", sc, sizeof sc);
+    /* setting.txt: texto cifrado con un XOR rotatorio (clave 0x73B5DBFA) */
+    const char* pal = "AREA=EUR\r\nMODEL=RVL-001(EUR)\r\nDVD=0\r\nMPCH=0x7FFE\r\nCODE=LEH\r\nSERNO=000000000\r\nVIDEO=PAL\r\nGAME=EU\r\n";
+    const char* usa = "AREA=USA\r\nMODEL=RVL-001(USA)\r\nDVD=0\r\nMPCH=0x7FFE\r\nCODE=LU\r\nSERNO=000000000\r\nVIDEO=NTSC\r\nGAME=US\r\n";
+    const char* jpn = "AREA=JPN\r\nMODEL=RVL-001(JPN)\r\nDVD=0\r\nMPCH=0x7FFE\r\nCODE=LJ\r\nSERNO=000000000\r\nVIDEO=NTSC\r\nGAME=JP\r\n";
+    const char* txt = game_id[3] == 'P' ? pal : game_id[3] == 'J' ? jpn : usa;
+    uint8_t st[0x100] = {0};
+    uint32_t key = 0x73B5DBFAu;
+    for (unsigned i = 0; i < sizeof st; i++) {
+        uint8_t c = i < strlen(txt) ? (uint8_t)txt[i] : 0;
+        st[i] = c ^ (uint8_t)key;
+        key = (key << 1) | (key >> 31);
+    }
+    write_if_missing("/title/00000001/00000002/data/setting.txt", st, sizeof st);
+}
+
+void ios_init(const char* nand_dir, const char* id, int language) {
+    snprintf(nand, sizeof nand, "%s", nand_dir);
+    snprintf(game_id, sizeof game_id, "%.6s", id);
+    lang = language;
+    mkdir(nand, 0755);
+    memset(fds, 0, sizeof fds);
+    ppcmsg = armmsg = ctrl = irq_flag = irq_mask = 0;
+    q_head = q_count = 0;
+    reply_in_flight = 0;
+    memset(hw_regs, 0, sizeof hw_regs);
+    hw_regs[0x194 / 4] = 0xFFFFFFFFu; /* HW_RESETS: nada en reset */
+    make_default_nand();
+}
+
+/* ---- /dev/fs --------------------------------------------------------------------- */
+#define FS_EEXIST (-105)
+#define FS_ENOENT (-106)
+static int fs_ioctl(uint32_t cmd, uint32_t in, uint32_t out, uint32_t outlen) {
+    char p[80], host[1200];
+    switch (cmd) {
+    case 3: /* CreateDir */
+    case 9: /* CreateFile */
+        guest_str(in + 6, p, 64);
+        if (nand_path(p, host, sizeof host)) return -101;
+        if (access(host, F_OK) == 0) return FS_EEXIST;
+        mkdirs_for(host);
+        if (cmd == 3) return mkdir(host, 0755) == 0 ? 0 : -101;
+        { FILE* f = fopen(host, "wb"); if (!f) return -101; fclose(f); }
+        return 0;
+    case 5: return 0; /* SetAttr */
+    case 6: { /* GetAttr */
+        guest_str(in, p, 64);
+        if (nand_path(p, host, sizeof host) || access(host, F_OK) != 0) return FS_ENOENT;
+        if (outlen >= 0x4C) {
+            W32(out, 0x1000); *pn_host(out + 4) = 0; *pn_host(out + 5) = 1;
+            for (int i = 0; i < 64; i++) *pn_host(out + 6 + (uint32_t)i) = (uint8_t)p[i];
+            *pn_host(out + 0x46) = 3; *pn_host(out + 0x47) = 3; *pn_host(out + 0x48) = 1; *pn_host(out + 0x49) = 0;
+        }
+        return 0;
+    }
+    case 7: /* Delete */
+        guest_str(in, p, 64);
+        if (nand_path(p, host, sizeof host)) return -101;
+        if (remove(host) != 0) return FS_ENOENT;
+        return 0;
+    case 8: { /* Rename */
+        char p2[80], host2[1200];
+        guest_str(in, p, 64);
+        guest_str(in + 64, p2, 64);
+        if (nand_path(p, host, sizeof host) || nand_path(p2, host2, sizeof host2)) return -101;
+        mkdirs_for(host2);
+        remove(host2);
+        return rename(host, host2) == 0 ? 0 : FS_ENOENT;
+    }
+    case 13: return 0; /* Shutdown */
+    default: return 0;
+    }
+}
+
+static int fs_ioctlv(uint32_t cmd, unsigned nin, unsigned nio, uint32_t vec) {
+    char p[80], host[1200];
+    uint32_t a0 = R32(vec), l0 = R32(vec + 4);
+    (void)l0;
+    if (cmd == 4) { /* ReadDir */
+        guest_str(a0, p, 64);
+        if (nand_path(p, host, sizeof host)) return -101;
+        DIR* d = opendir(host);
+        if (!d) return FS_ENOENT;
+        uint32_t names = 0, count_out;
+        uint32_t max = 0xFFFFFFFFu;
+        if (nin >= 2 && nio >= 2) { max = R32(R32(vec + 8)); names = R32(vec + 16); count_out = R32(vec + 24); }
+        else count_out = R32(vec + 8 * nin);
+        uint32_t n = 0, w = 0;
+        struct dirent* e;
+        while ((e = readdir(d))) {
+            if (e->d_name[0] == '.') continue;
+            if (names && n < max) {
+                size_t l = strlen(e->d_name);
+                for (size_t i = 0; i <= l; i++) *pn_host(names + w + (uint32_t)i) = (uint8_t)e->d_name[i];
+                w += (uint32_t)l + 1;
+            }
+            n++;
+        }
+        closedir(d);
+        W32(count_out, names && n > max ? max : n);
+        return 0;
+    }
+    if (cmd == 12) { /* GetUsage */
+        if (nin + nio >= 3) { W32(R32(vec + 8), 16); W32(R32(vec + 16), 8); }
+        return 0;
+    }
+    return 0;
+}
+
+/* ---- /dev/di ------------------------------------------------------------------------ */
+static int di_ioctl(uint32_t cmd, uint32_t in, uint32_t out, uint32_t outlen) {
+    switch (cmd) {
+    case 0x70: { /* ReadDiskID */
+        uint8_t id[0x20];
+        disc_read(0, id, sizeof id);
+        for (unsigned i = 0; i < 0x20 && i < outlen; i++) *pn_host(out + i) = id[i];
+        memcpy(pn_host(0x80000000u), id, 0x20);
+        return 1;
+    }
+    case 0x71: { /* Read (partición, desplazamiento en palabras) */
+        uint32_t len = R32(in + 4);
+        uint64_t off = (uint64_t)R32(in + 8) << 2;
+        if (len > outlen) len = outlen;
+        return disc_read(off, pn_host(out), len) == 0 ? 1 : 2;
+    }
+    case 0x8D: /* lectura sin cifrar del disco crudo: no existe en la carpeta extraída */
+        memset(pn_host(out), 0, outlen);
+        return 1;
+    case 0xE0: /* RequestError */
+        if (outlen >= 4) W32(out, 0);
+        return 1;
+    case 0x88: case 0x7A: /* estado de la tapa: cerrada, con disco */
+        if (outlen >= 4) W32(out, 0);
+        return 1;
+    default: /* reset, seek, parar motor, borrar interrupción, audio: nada que hacer */
+        return 1;
+    }
+}
+
+/* ---- /dev/es ------------------------------------------------------------------------ */
+static uint64_t title_id(void) {
+    return 0x0001000000000000ull | ((uint64_t)(uint8_t)game_id[0] << 24) | ((uint64_t)(uint8_t)game_id[1] << 16) |
+           ((uint64_t)(uint8_t)game_id[2] << 8) | (uint8_t)game_id[3];
+}
+static int es_ioctlv(uint32_t cmd, unsigned nin, unsigned nio, uint32_t vec) {
+    uint32_t out0 = nio ? R32(vec + 8 * nin) : 0, len0 = nio ? R32(vec + 8 * nin + 4) : 0;
+    switch (cmd) {
+    case 0x20: /* GetTitleID */
+        if (len0 >= 8) W64(out0, title_id());
+        return 0;
+    case 0x1D: { /* GetDataDir */
+        char dir[40];
+        uint64_t t = title_id();
+        snprintf(dir, sizeof dir, "/title/%08x/%08x/data", (unsigned)(t >> 32), (unsigned)t);
+        for (unsigned i = 0; i <= strlen(dir) && i < len0; i++) *pn_host(out0 + i) = (uint8_t)dir[i];
+        return 0;
+    }
+    default:
+        if (out0 && len0) memset(pn_host(out0), 0, len0 > 0x100 ? 0x100 : len0);
+        return 0;
+    }
+}
+
+/* ---- una petición -------------------------------------------------------------------- */
+static int open_device(const char* path, uint32_t mode) {
+    if (!strcmp(path, "/dev/di")) return new_fd(D_DI);
+    if (!strcmp(path, "/dev/fs")) return new_fd(D_FS);
+    if (!strcmp(path, "/dev/es")) return new_fd(D_ES);
+    if (!strcmp(path, "/dev/stm/immediate")) return new_fd(D_STM_IMM);
+    if (!strcmp(path, "/dev/stm/eventhook")) return new_fd(D_STM_EVT);
+    if (!strncmp(path, "/dev/usb/oh1", 12)) return new_fd(D_NULL_HOLD); /* Bluetooth: nunca responde */
+    if (!strncmp(path, "/dev/", 5)) return -6; /* red, SD, teclado...: no existen */
+    /* archivo de la NAND */
+    char host[1200];
+    if (nand_path(path, host, sizeof host)) return FS_ENOENT;
+    FILE* f = fopen(host, mode & 2 ? "r+b" : "rb");
+    if (!f) return FS_ENOENT;
+    int fd = new_fd(D_FILE);
+    if (fd < 0) { fclose(f); return fd; }
+    fds[fd].f = f;
+    snprintf(fds[fd].host, sizeof fds[fd].host, "%s", host);
+    fseek(f, 0, SEEK_END);
+    fds[fd].size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    return fd;
+}
+
+/* devuelve 0 si la petición queda retenida (sin respuesta) */
+static int handle(uint32_t a) {
+    uint32_t cmd = R32(a), fdn = R32(a + 8);
+    int32_t result = 0;
+    Fd* fd = fdn < 32 ? &fds[fdn] : NULL;
+    switch (cmd) {
+    case 1: { /* open */
+        char path[128];
+        guest_str(R32(a + 0x0C), path, sizeof path);
+        result = open_device(path, R32(a + 0x10));
+        break;
+    }
+    case 2: /* close */
+        if (fd && fd->kind == D_FILE && fd->f) fclose(fd->f);
+        if (fd) fd->kind = D_FREE;
+        break;
+    case 3: case 4: /* read / write */
+        if (fd && fd->kind == D_FILE && fd->f) {
+            uint32_t buf = R32(a + 0x0C), len = R32(a + 0x10);
+            if (cmd == 3) result = (int32_t)fread(pn_host(buf), 1, len, fd->f);
+            else { result = (int32_t)fwrite(pn_host(buf), 1, len, fd->f); fflush(fd->f); }
+        } else result = -4;
+        break;
+    case 5: /* seek */
+        if (fd && fd->kind == D_FILE && fd->f) {
+            int wh = (int)R32(a + 0x10);
+            fseek(fd->f, (long)(int32_t)R32(a + 0x0C), wh == 0 ? SEEK_SET : wh == 1 ? SEEK_CUR : SEEK_END);
+            result = (int32_t)ftell(fd->f);
+        } else result = -4;
+        break;
+    case 6: { /* ioctl */
+        uint32_t ic = R32(a + 0x0C), in = R32(a + 0x10), out = R32(a + 0x18), outlen = R32(a + 0x1C);
+        if (!fd) { result = -4; break; }
+        switch (fd->kind) {
+        case D_DI: result = di_ioctl(ic, in, out, outlen); break;
+        case D_FS: result = fs_ioctl(ic, in, out, outlen); break;
+        case D_FILE:
+            if (ic == 11 && outlen >= 8) { W32(out, (uint32_t)fd->size); W32(out + 4, (uint32_t)ftell(fd->f)); }
+            result = 0;
+            break;
+        case D_STM_EVT: case D_NULL_HOLD: return 0; /* retenida */
+        default: result = 0; break;
+        }
+        break;
+    }
+    case 7: { /* ioctlv */
+        uint32_t ic = R32(a + 0x0C), nin = R32(a + 0x10), nio = R32(a + 0x14), vec = R32(a + 0x18);
+        if (!fd) { result = -4; break; }
+        switch (fd->kind) {
+        case D_FS: result = fs_ioctlv(ic, nin, nio, vec); break;
+        case D_ES: result = es_ioctlv(ic, nin, nio, vec); break;
+        case D_DI:
+            if (ic == 0x8B) { /* OpenPartition: la extracción ya es la partición */
+                result = 1;
+                if (nio >= 1) {
+                    uint32_t tmd = R32(vec + 8 * nin), tl = R32(vec + 8 * nin + 4);
+                    if (tmd && tl) memset(pn_host(tmd), 0, tl);
+                }
+            } else result = 1;
+            break;
+        case D_NULL_HOLD: return 0;
+        default: result = 0; break;
+        }
+        break;
+    }
+    default: result = -4; break;
+    }
+    W32(a + 4, (uint32_t)result);
+    W32(a + 8, cmd);
+    W32(a + 0, 8); /* IPC_REPLY */
+    return 1;
+}
+
+static void queue_reply(uint32_t a) {
+    if (q_count < QCAP) replies[(q_head + q_count++) % QCAP] = a;
+}
+
+int ios_tick(void) {
+    if (!reply_in_flight && q_count && !(ctrl & Y1)) {
+        armmsg = replies[q_head];
+        q_head = (q_head + 1) % QCAP;
+        q_count--;
+        ctrl |= Y1;
+        reply_in_flight = 1;
+        if (ctrl & IY1) ipc_interrupt();
+    }
+    return ios_irq_pending();
+}
+
+/* ---- MMIO ----------------------------------------------------------------------------- */
+uint32_t ios_hw_read(unsigned off, unsigned size) {
+    uint32_t v;
+    switch (off & ~3u) {
+    case 0x00: v = ppcmsg; break;
+    case 0x04: v = ctrl; break;
+    case 0x08: v = armmsg; break;
+    case 0x30: v = irq_flag; break;
+    case 0x34: v = irq_mask; break;
+    case 0x10: { static uint32_t t; v = (t += 64); break; } /* HW_TIMER: siempre avanza */
+    default: v = hw_regs[(off & 0x3FF) / 4]; break;
+    }
+    unsigned sh = (4 - size - (off & 3)) * 8;
+    return size == 4 ? v : (v >> sh) & ((1u << (8 * size)) - 1u);
+}
+
+void ios_hw_write(unsigned off, uint32_t value, unsigned size) {
+    if (size != 4) { /* los registros de IPC se escriben con stw; lo demás se guarda */
+        hw_regs[(off & 0x3FF) / 4] = value;
+        return;
+    }
+    switch (off) {
+    case 0x00: ppcmsg = value; break;
+    case 0x04: {
+        if (value & Y1) { ctrl &= ~(uint32_t)Y1; reply_in_flight = 0; }
+        if (value & Y2) ctrl &= ~(uint32_t)Y2;
+        ctrl = (ctrl & ~(uint32_t)(IY1 | IY2)) | (value & (IY1 | IY2));
+        if (value & X2) reply_in_flight = 0;
+        if (value & X1) {
+            /* acuse inmediato; la respuesta llega en el siguiente tick */
+            ctrl |= Y2;
+            if (ctrl & IY2) ipc_interrupt();
+            if (handle(ppcmsg)) queue_reply(ppcmsg);
+        }
+        break;
+    }
+    case 0x30: irq_flag &= ~value; update_irq(); break;
+    case 0x34: irq_mask = value; update_irq(); break;
+    default: hw_regs[(off & 0x3FF) / 4] = value; break;
+    }
+}

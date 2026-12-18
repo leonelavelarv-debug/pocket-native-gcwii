@@ -35,6 +35,16 @@ La idea de las páginas de ceros bajo demanda viene de
 https://github.com/patchzyy/wiicompiled — referencia de diseño (base fija de
 memoria para VA de 39 bits); no se copió código.
 
+## zeldaret/ss — CC0 1.0
+https://github.com/zeldaret/ss. `titles/SOUP01/soue01_symbols.txt` son
+direcciones y tamaños de funciones de su `config/SOUE01/symbols.txt`;
+las estructuras KPADStatus y OSModuleHeader siguen sus encabezados.
+
+## Dolphin — GPL-2.0-or-later
+https://github.com/dolphin-emu/dolphin. `kit/fetch-deps.sh` baja
+`Data/Sys/totaldb.dsy` (base de firmas del SDK) a `third_party/`; no viene en
+este repositorio. `pnwii.py` reimplementa su suma de firmas para leerla.
+
 ## NWiiRecomp — no usado
 Su licencia (no comercial, con restricciones heredables) es incompatible con
 la GPL-3: no se copió ni se enlaza ningún archivo suyo.

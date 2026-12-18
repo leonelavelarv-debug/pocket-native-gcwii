@@ -22,7 +22,7 @@ cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build
 build/bench_cpu_dolrecomp; build/bench_cpu_pn   # comparativa de memoria
 ```
 
-Deben pasar 6 conjuntos (5 si no tienes glslang).
+Deben pasar 10 conjuntos (9 si no tienes glslang).
 
 ## 3. Un juego
 
@@ -39,6 +39,11 @@ carpeta:
 ```bash
 kit/build-game.sh /mnt/c/juegos/SOUP01 --wii --scale 0.75
 ```
+
+Para Skyward Sword y otros juegos de Wii, ver también
+[titles/SOUP01/LEEME.md](../titles/SOUP01/LEEME.md). Si al kit le falta
+alguna función del SDK, expórtala desde Dolphin y pásala con
+`--dolphin-map archivo.map`.
 
 Sale todo en `out/ports/`. Un perfil en `titles/<ID>/profile.conf` (copia
 `titles/_ejemplo`) ajusta escala, energía y precisión de float.

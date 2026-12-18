@@ -28,6 +28,8 @@
 #include "gx/gx.h"
 #include "gx/gx_gles.h"
 #include "hw/hw.h"
+#include "hle/hle.h"
+#include "wii/ios.h"
 
 /* el juego recompilado (kit/ genera glue.c) */
 PnFunction pn_game_find(u32 address);
@@ -36,6 +38,8 @@ void hw_fifo_advance(size_t bytes);
 void hw_set_audio_sink(void (*sink)(const int16_t*, unsigned, unsigned));
 
 static volatile int quit;
+static int wii_mode;
+static uint64_t quit_hold_ns;
 static SDL_Window* window;
 static SDL_GameController* pad;
 static SDL_AudioDeviceID audio;
@@ -155,6 +159,50 @@ static void poll_pad(void) {
     hw_set_pad(0, &p);
 }
 
+/* ---- controles de Wii (Skyward Sword y similares) ------------------------------
+ * Stick izq. = Nunchuk; stick der. = espada (pose del Wiimote, moverlo rápido
+ * es un tajo); A = A; B = B; X = escudo (sacudir Nunchuk); Y = sacudir
+ * Wiimote (giro); L1 = Z; R1 = C; L2 mantenido = el stick der. mueve el
+ * puntero; R2 = 1; L3 = 2; R3 = HOME; Select = -, Start = +;
+ * Select+Start 1 s = salir. */
+static float axisf(Sint16 v) { float f = (float)v / 32767.f; return f > 1.f ? 1.f : f < -1.f ? -1.f : (f > -0.12f && f < 0.12f ? 0.f : f); }
+static void poll_wii(void) {
+    if (!pad) return;
+    PnWiiInput w = {0};
+#define B(btn) SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_##btn)
+    if (B(B)) w.buttons |= WB_A;
+    if (B(A)) w.buttons |= WB_B;
+    if (B(LEFTSHOULDER)) w.buttons |= WB_Z;
+    if (B(RIGHTSHOULDER)) w.buttons |= WB_C;
+    if (B(LEFTSTICK)) w.buttons |= WB_2;
+    if (B(RIGHTSTICK)) w.buttons |= WB_HOME;
+    if (B(DPAD_UP)) w.buttons |= WB_UP;
+    if (B(DPAD_DOWN)) w.buttons |= WB_DOWN;
+    if (B(DPAD_LEFT)) w.buttons |= WB_LEFT;
+    if (B(DPAD_RIGHT)) w.buttons |= WB_RIGHT;
+    int back = B(BACK), start = B(START);
+    w.shake_nunchuk = B(Y);
+    w.shake_remote = B(X);
+#undef B
+    if (back && start) {
+        if (!quit_hold_ns) quit_hold_ns = now_ns();
+        else if (now_ns() - quit_hold_ns > 1000000000ull) quit = 1;
+    } else {
+        quit_hold_ns = 0;
+        if (back) w.buttons |= WB_MINUS;
+        if (start) w.buttons |= WB_PLUS;
+    }
+    w.lx = axisf(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX));
+    w.ly = -axisf(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY));
+    w.rx = axisf(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX));
+    w.ry = -axisf(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY));
+    if (SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 16000) w.pointer_mode = 1;
+    if (SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16000) w.buttons |= WB_1;
+    hle_set_wii_input(&w);
+}
+
+static float envf(const char* name, float def) { const char* v = getenv(name); return v ? (float)atof(v) : def; }
+
 /* ---- hilo del CPU ------------------------------------------------------------------ */
 static CPUState cpu;
 static PnGame game;
@@ -191,7 +239,7 @@ int main(int argc, char** argv) {
     int wii = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--scale") && i + 1 < argc) scale = (float)atof(argv[++i]);
-        else if (!strcmp(argv[i], "--wii")) wii = 1;
+        else if (!strcmp(argv[i], "--wii")) wii = wii_mode = 1;
         else if (!strcmp(argv[i], "--fps")) show_fps = 1;
         else if (!strcmp(argv[i], "--data") && i + 1 < argc) data = argv[++i];
         else game_path = argv[i];
@@ -214,6 +262,18 @@ int main(int argc, char** argv) {
     game.text_base = info.text_base;
     char path[1024];
     if (data) { snprintf(path, sizeof path, "%s/misses.txt", data); pn_run_set_miss_log(path); }
+    if (wii) {
+        /* IOS (disco, NAND, SYSCONF), ganchos del SDK y RELs en dirección fija */
+        snprintf(path, sizeof path, "%s/nand", data ? data : ".");
+        ios_init(path, disc_game_id(), (int)envf("PN_LANG", 4)); /* 4 = español */
+        snprintf(path, sizeof path, "%s/hooks.conf", data ? data : ".");
+        if (hle_load_hooks(path) < 0) fprintf(stderr, "aviso: sin hooks.conf: no habrá RELs ni mando de Wii\n");
+        snprintf(path, sizeof path, "%s/rels.bin", data ? data : ".");
+        if (hle_load_rels(path) < 0) fprintf(stderr, "aviso: sin rels.bin (el juego no carga módulos)\n");
+        PnMplsTuning t = {envf("PN_MPLS_YAW", 0.9f), envf("PN_MPLS_PITCH", 0.7f), envf("PN_MPLS_FOLLOW", 0.45f),
+                          envf("PN_MPLS_SCALE", 9.55f), {0, 1, 2}, {envf("PN_MPLS_SX", 1), envf("PN_MPLS_SY", 1), envf("PN_MPLS_SZ", 1)}};
+        hle_set_mpls_tuning(&t);
+    }
 
     /* ---- SDL: KMS/DRM en Knulli, GLES 3.0 ---- */
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO) != 0) {
@@ -261,7 +321,7 @@ int main(int argc, char** argv) {
     while (!quit) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) if (e.type == SDL_QUIT) quit = 1;
-        poll_pad();
+        if (wii_mode) poll_wii(); else poll_pad();
         size_t r = atomic_load_explicit(&ring_r, memory_order_relaxed);
         size_t wpos = atomic_load_explicit(&ring_w, memory_order_acquire);
         if (r == wpos) {

@@ -1,0 +1,69 @@
+/* De punta a punta: REL sintético -> DolRecomp -> pnwii.py relpack/relglue
+ * -> OSLink en HLE -> el prólogo del REL corre recompilado y llama a otro REL.
+ * Lo arma tests/test_rel_pipeline.sh. Pocket Native GC/Wii — GPL-3.0+. */
+#include "hle.h"
+#include "pn_cpu.h"
+#include "pn_run.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+PnFunction pn_rel_lookup(u32 a);
+static PnFunction find(u32 a) { return pn_rel_lookup(a); }
+static int failures;
+#define CHECK(c) do { if (!(c)) { failures++; fprintf(stderr, "FALLA %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+static uint32_t R(uint32_t a) { const uint8_t* p = pn_host(a); return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+
+static uint32_t load_into_heap(const char* path, uint32_t at) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(pn_host(at), 1, 0x10000, f);
+    fclose(f);
+    return (uint32_t)n;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 4) return 2;
+    if (pn_mem_init(PN_CONSOLE_WII)) return 2;
+    CHECK(hle_load_rels(argv[1]) == 2);
+    FILE* hk = fopen("/tmp/pn_hooks.conf", "w");
+    fprintf(hk, "OSLink 0x80001000\nOSUnlink 0x80001010\n");
+    fclose(hk);
+    CHECK(hle_load_hooks("/tmp/pn_hooks.conf") == 2);
+    CPUState c;
+    pn_cpu_attach(&c);
+    /* el juego carga los RELs en su montón (MEM2) y llama a OSLink */
+    uint32_t m1 = 0x90100000u, m2 = 0x90120000u;
+    CHECK(load_into_heap(argv[2], m1) > 0x80);
+    CHECK(load_into_heap(argv[3], m2) > 0x40);
+    memset(pn_host(0x84000000u), 0xAB, 0x100); /* basura donde irá el bss */
+    c.gpr[3] = m1; c.gpr[4] = 0x90130000u; c.lr = 0x80002000u;
+    CHECK(dolrecomp_host_hook(&c, 0x80001000u) == 1);
+    CHECK(c.gpr[3] == 1 && c.pc == 0x80002000u);
+    c.gpr[3] = m2; c.lr = 0x80002000u;
+    CHECK(dolrecomp_host_hook(&c, 0x80001000u) == 1);
+    /* encabezado como lo deja OSLink: prólogo absoluto, lista de módulos */
+    CHECK(R(m1 + 0x34) == 0x8400006Cu);
+    CHECK(R(0x800030C8u) == m1 && R(0x800030CCu) == m2 && R(m1 + 4) == m2 && R(m2 + 8) == m1);
+    CHECK(R(0x8400008Cu) == 0x8400006Cu && R(0x84000090u) == 0x80003100u); /* datos reubicados */
+    CHECK(R(0x84000098u) == 0); /* bss borrado (alineado a 8 tras fixSize 0x94) */
+    /* el prólogo corre recompilado: deja la dirección de datos y llama al módulo 2 (li r3,7) */
+    PnGame g = {.find = find};
+    volatile int quit = 0;
+    c.pc = R(m1 + 0x34);
+    c.lr = 0x81234564u;
+    c.gpr[3] = 0;
+    c.gpr[1] = 0x80700000u; /* pila */
+    PnRunResult r = pn_run(&c, &g, &quit);
+    CHECK(r == PN_RUN_MISS && c.pc == 0x81234564u);
+    CHECK(c.gpr[3] == 7);
+    /* OSUnlink saca al módulo 1 de la lista */
+    c.gpr[3] = m1; c.lr = 0x80002000u;
+    CHECK(dolrecomp_host_hook(&c, 0x80001010u) == 1);
+    CHECK(R(0x800030C8u) == m2 && R(m2 + 8) == 0);
+    pn_mem_shutdown();
+    if (failures) return 1;
+    puts("RELs: relpack + OSLink HLE + código recompilado entre RELs OK");
+    return 0;
+}

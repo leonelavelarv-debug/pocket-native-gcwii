@@ -1,0 +1,67 @@
+/* Wiimote + Nunchuk + MotionPlus sintéticos: botones, stick, tajo con el
+ * stick derecho y ganchos de KPAD/WPAD. Pocket Native GC/Wii — GPL-3.0+. */
+#include "hle.h"
+#include "pn_cpu.h"
+#include "pn_run.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+static int failures;
+#define CHECK(c) do { if (!(c)) { failures++; fprintf(stderr, "FALLA %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+static uint32_t R(uint32_t a) { const uint8_t* p = pn_host(a); return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+static float F(uint32_t a) { uint32_t v = R(a); float f; memcpy(&f, &v, 4); return f; }
+
+int main(void) {
+    if (pn_mem_init(PN_CONSOLE_WII)) return 2;
+    FILE* f = fopen("/tmp/pn_hooks_w.conf", "w");
+    fprintf(f, "KPADReadEx 0x80002000\nWPADProbe 0x80002010\nKPADGetMplsStatus 0x80002020\n");
+    fclose(f);
+    CHECK(hle_load_hooks("/tmp/pn_hooks_w.conf") == 3);
+    CPUState c;
+    pn_cpu_attach(&c);
+    const uint32_t S = 0x90200000u, RES = 0x90201000u, TYPE = 0x90201004u;
+
+    PnWiiInput in = {0};
+    in.buttons = WB_A | WB_Z;
+    in.lx = 0.5f; in.ly = -1.f;
+    hle_set_wii_input(&in);
+    c.gpr[3] = 0; c.gpr[4] = S; c.gpr[5] = 16; c.gpr[6] = RES; c.lr = 0x80001234u;
+    CHECK(dolrecomp_host_hook(&c, 0x80002000u) && c.gpr[3] == 1 && c.pc == 0x80001234u && R(RES) == 0);
+    CHECK(R(S) == (WB_A | WB_Z) && R(S + 4) == (WB_A | WB_Z));
+    CHECK(*pn_host(S + 0x5C) == 6 && *pn_host(S + 0x5F) == 16);
+    CHECK(F(S + 0x60) == 0.5f && F(S + 0x64) == -1.f);
+    CHECK(fabsf(F(S + 0xD8) - 1.f) < 1e-5f); /* base y = (0,1,0) en reposo */
+    /* segundo cuadro: A sigue apretado (no es trig), Z soltado (release) */
+    in.buttons = WB_A;
+    hle_set_wii_input(&in);
+    c.gpr[3] = 0; c.gpr[4] = S; c.gpr[6] = RES;
+    dolrecomp_host_hook(&c, 0x80002000u);
+    CHECK(R(S) == WB_A && R(S + 4) == 0 && R(S + 8) == WB_Z);
+    /* tajo: stick derecho a la derecha de golpe -> giro grande en guiñada */
+    in.rx = 1.f;
+    hle_set_wii_input(&in);
+    c.gpr[3] = 0; c.gpr[4] = S; c.gpr[6] = RES;
+    dolrecomp_host_hook(&c, 0x80002000u);
+    float yaw_rate = F(S + 0xB4);
+    CHECK(fabsf(yaw_rate) > 1.f);
+    /* manteniendo la pose, la velocidad baja */
+    for (int i = 0; i < 20; i++) { c.gpr[3] = 0; c.gpr[4] = S; dolrecomp_host_hook(&c, 0x80002000u); }
+    CHECK(fabsf(F(S + 0xB4)) < 0.05f);
+    /* canal 1: sin mando */
+    c.gpr[3] = 1; c.gpr[4] = S; c.gpr[6] = RES;
+    dolrecomp_host_hook(&c, 0x80002000u);
+    CHECK(c.gpr[3] == 0 && (int32_t)R(RES) == -1);
+    /* WPADProbe y estado de la MotionPlus */
+    c.gpr[3] = 0; c.gpr[4] = TYPE;
+    dolrecomp_host_hook(&c, 0x80002010u);
+    CHECK(c.gpr[3] == 0 && R(TYPE) == 6);
+    c.gpr[3] = 0;
+    dolrecomp_host_hook(&c, 0x80002020u);
+    CHECK(c.gpr[3] == 5);
+    pn_mem_shutdown();
+    if (failures) return 1;
+    printf("Wiimote sintético OK (tajo: %.2f vueltas/s)\n", yaw_rate);
+    return 0;
+}

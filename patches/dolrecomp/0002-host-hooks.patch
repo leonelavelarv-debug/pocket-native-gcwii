@@ -1,0 +1,83 @@
+diff --git a/src/backend/emitter.c b/src/backend/emitter.c
+index 3043b69..8b0fbad 100644
+--- a/src/backend/emitter.c
++++ b/src/backend/emitter.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // Copyright (C) 2026 ExpansionPak
+ 
+@@ -1907,6 +1908,60 @@ static void emit_counted_loop(FILE* out, const PPCInst* insts,
+     fprintf(out, "}\n\n");
+ }
+ 
++/* Host hooks (Pocket Native): DOLRECOMP_HOST_HOOKS names a file with one
++   hex guest address per line. At each of those instructions the generated
++   code first asks the host, through dolrecomp_host_hook(ctx, pc), whether it
++   wants to run the function itself (HLE of OSLink, KPADRead...). When the
++   host returns nonzero it has already set ctx->pc (normally to lr), so the
++   function just returns. */
++static u32* g_host_hooks;
++static u32 g_host_hook_count;
++static int g_host_hooks_loaded;
++
++static int host_hook_compare(const void* a, const void* b) {
++    u32 x = *(const u32*)a, y = *(const u32*)b;
++    return x < y ? -1 : x > y;
++}
++
++static void host_hooks_load(void) {
++    g_host_hooks_loaded = 1;
++    const char* path = getenv("DOLRECOMP_HOST_HOOKS");
++    if (!path || !path[0])
++        return;
++    FILE* f = fopen(path, "r");
++    if (!f) {
++        fprintf(stderr, "warning: cannot open DOLRECOMP_HOST_HOOKS '%s'\n", path);
++        return;
++    }
++    char line[128];
++    while (fgets(line, sizeof(line), f)) {
++        char* end = NULL;
++        unsigned long v = strtoul(line, &end, 16);
++        if (end == line)
++            continue;
++        u32* grown = (u32*)realloc(g_host_hooks, (g_host_hook_count + 1u) * sizeof(u32));
++        if (!grown)
++            break;
++        g_host_hooks = grown;
++        g_host_hooks[g_host_hook_count++] = (u32)v;
++    }
++    fclose(f);
++    qsort(g_host_hooks, g_host_hook_count, sizeof(u32), host_hook_compare);
++    printf("  host hooks: %u\n", g_host_hook_count);
++}
++
++static bool is_host_hook(u32 address) {
++    if (!g_host_hooks_loaded)
++        host_hooks_load();
++    u32 lo = 0, hi = g_host_hook_count;
++    while (lo < hi) {
++        u32 mid = lo + (hi - lo) / 2u;
++        if (g_host_hooks[mid] < address) lo = mid + 1u;
++        else hi = mid;
++    }
++    return lo < g_host_hook_count && g_host_hooks[lo] == address;
++}
++
+ bool emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr) {
+     u32 func_end = func_addr + count * 4u;
+     CFunctionCFG cfg;
+@@ -1938,6 +1993,12 @@ bool emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr) {
+ 
+     for (u32 i = 0; i < count; i++) {
+         fprintf(out, "label_%08X:\n", insts[i].address);
++        if (is_host_hook(insts[i].address)) {
++            fprintf(out, "    {\n        int dolrecomp_host_hook(CPUState* ctx, u32 pc);\n");
++            fprintf(out, "        ctx->pc = 0x%08Xu;\n", insts[i].address);
++            fprintf(out, "        if (dolrecomp_host_hook(ctx, 0x%08Xu)) return;\n    }\n",
++                    insts[i].address);
++        }
+         if (cfg.loop_ends[i] != UINT32_MAX) {
+             u32 continuation = insts[cfg.loop_ends[i]].address + 4u;
+             fprintf(out, "    loop_%08X(ctx);\n", insts[i].address);

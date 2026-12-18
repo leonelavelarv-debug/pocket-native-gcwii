@@ -1,0 +1,137 @@
+/* IOS HLE: IPC con acuse y respuesta, /dev/di, NAND por /dev/fs, /dev/es,
+ * SYSCONF. Pocket Native GC/Wii — GPL-3.0-or-later. */
+#include "ios.h"
+#include "hw.h"
+#include "pn_cpu.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+#define CHECK(c) do { if (!(c)) { failures++; fprintf(stderr, "FALLA %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+static uint32_t R(uint32_t a) { const uint8_t* p = pn_host(a); return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+static void W(uint32_t a, uint32_t v) { uint8_t* p = pn_host(a); p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+static uint32_t raised;
+void hw_raise(uint32_t c) { raised |= c; }
+void hw_lower(uint32_t c) { raised &= ~c; }
+
+/* disco falso: bytes = índice & 0xFF */
+int disc_read(uint64_t off, void* dst, uint32_t size) { for (uint32_t i = 0; i < size; i++) ((uint8_t*)dst)[i] = (uint8_t)(off + i); return 0; }
+
+/* manda una petición y espera respuesta como lo haría el SO */
+#define REQ 0x10100000u
+static int32_t ipc(void) {
+    ios_hw_write(0x34, 0x40000000u, 4);  /* máscara de IPC */
+    ios_hw_write(0x00, REQ, 4);
+    ios_hw_write(0x04, 0x31, 4);         /* X1 + IY1 + IY2 */
+    CHECK(ios_hw_read(0x04, 4) & 2);     /* acuse Y2 */
+    ios_hw_write(0x04, 0x32, 4);         /* reconocer Y2 */
+    ios_hw_write(0x30, 0x40000000u, 4);
+    ios_tick();
+    CHECK(ios_hw_read(0x04, 4) & 4);     /* respuesta Y1 */
+    CHECK(ios_hw_read(0x08, 4) == REQ);
+    CHECK(raised & PI_INT_WII_IPC);
+    ios_hw_write(0x04, 0x34 | 8, 4);     /* reconocer Y1 + X2 */
+    ios_hw_write(0x30, 0x40000000u, 4);
+    CHECK(R(REQ) == 8);
+    return (int32_t)R(REQ + 4);
+}
+static void put_str(uint32_t a, const char* s) { memcpy(pn_host(a), s, strlen(s) + 1); }
+
+int main(void) {
+    if (system("rm -rf /tmp/pn_nand") != 0) return 2;
+    if (pn_mem_init(PN_CONSOLE_WII)) return 2;
+    ios_init("/tmp/pn_nand", "SOUP01", 4);
+
+    /* /dev/di: abrir y leer 16 bytes desde 0x1000 (desplazamiento en palabras) */
+    put_str(0x10101000u, "/dev/di");
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 1); W(REQ + 0x0C, 0x10101000u); W(REQ + 0x10, 0);
+    int32_t di = ipc();
+    CHECK(di >= 0);
+    W(0x10102000u, 0x71000000u); W(0x10102004u, 16); W(0x10102008u, 0x1000 >> 2);
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 6); W(REQ + 8, (uint32_t)di); W(REQ + 0x0C, 0x71); W(REQ + 0x10, 0x10102000u); W(REQ + 0x14, 0x20);
+    W(REQ + 0x18, 0x10103000u); W(REQ + 0x1C, 16);
+    CHECK(ipc() == 1);
+    CHECK(*pn_host(0x10103000u) == 0x00 && *pn_host(0x10103005u) == 0x05);
+
+    /* /dev/fs: crear archivo de partida, escribirlo, leerlo */
+    put_str(0x10101100u, "/dev/fs");
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 1); W(REQ + 0x0C, 0x10101100u);
+    int32_t fs = ipc();
+    CHECK(fs >= 0);
+    memset(pn_host(0x10104000u), 0, 0x4C);
+    put_str(0x10104006u, "/title/00010000/534f5550/data/wiiking2.sav");
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 6); W(REQ + 8, (uint32_t)fs); W(REQ + 0x0C, 9); W(REQ + 0x10, 0x10104000u); W(REQ + 0x14, 0x4C);
+    CHECK(ipc() == 0);
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 6); W(REQ + 8, (uint32_t)fs); W(REQ + 0x0C, 9); W(REQ + 0x10, 0x10104000u); W(REQ + 0x14, 0x4C);
+    CHECK(ipc() == -105); /* ya existe */
+    put_str(0x10105000u, "/title/00010000/534f5550/data/wiiking2.sav");
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 1); W(REQ + 0x0C, 0x10105000u); W(REQ + 0x10, 3);
+    int32_t f = ipc();
+    CHECK(f >= 0);
+    put_str(0x10106000u, "Hylia");
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 4); W(REQ + 8, (uint32_t)f); W(REQ + 0x0C, 0x10106000u); W(REQ + 0x10, 6);
+    CHECK(ipc() == 6);
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 5); W(REQ + 8, (uint32_t)f); W(REQ + 0x0C, 0); W(REQ + 0x10, 0);
+    CHECK(ipc() == 0);
+    memset(pn_host(0x10107000u), 0, 8);
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 3); W(REQ + 8, (uint32_t)f); W(REQ + 0x0C, 0x10107000u); W(REQ + 0x10, 6);
+    CHECK(ipc() == 6 && strcmp((char*)pn_host(0x10107000u), "Hylia") == 0);
+    /* un archivo que no existe */
+    put_str(0x10105100u, "/title/00010000/534f5550/data/nada.bin");
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 1); W(REQ + 0x0C, 0x10105100u); W(REQ + 0x10, 1);
+    CHECK(ipc() == -106);
+    /* SYSCONF por defecto existe en la NAND y tiene IPL.LNG = 4 (español) */
+    FILE* sc = fopen("/tmp/pn_nand/shared2/sys/SYSCONF", "rb");
+    CHECK(sc != NULL);
+    if (sc) {
+        uint8_t b[0x4000];
+        CHECK(fread(b, 1, sizeof b, sc) == sizeof b);
+        fclose(sc);
+        CHECK(memcmp(b, "SCv0", 4) == 0 && memcmp(b + 0x3FFC, "SCed", 4) == 0);
+        unsigned first = (b[6] << 8) | b[7];
+        CHECK(b[first] == ((3 << 5) | 6) && memcmp(b + first + 1, "IPL.LNG", 7) == 0 && b[first + 8] == 4);
+    }
+
+    /* /dev/es: GetTitleID por ioctlv */
+    put_str(0x10101200u, "/dev/es");
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 1); W(REQ + 0x0C, 0x10101200u);
+    int32_t es = ipc();
+    W(0x10108000u, 0x10109000u); W(0x10108004u, 8);
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 7); W(REQ + 8, (uint32_t)es); W(REQ + 0x0C, 0x20); W(REQ + 0x10, 0); W(REQ + 0x14, 1); W(REQ + 0x18, 0x10108000u);
+    CHECK(ipc() == 0);
+    CHECK(R(0x10109000u) == 0x00010000u && R(0x10109004u) == 0x534F5550u);
+
+    /* Bluetooth: se abre, pero un ioctl queda retenido (sin respuesta) */
+    put_str(0x10101300u, "/dev/usb/oh1/57e/305");
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 1); W(REQ + 0x0C, 0x10101300u);
+    int32_t bt = ipc();
+    CHECK(bt >= 0);
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 7); W(REQ + 8, (uint32_t)bt);
+    ios_hw_write(0x00, REQ, 4);
+    ios_hw_write(0x04, 0x31, 4);
+    ios_hw_write(0x04, 0x32, 4);
+    ios_tick();
+    CHECK(!(ios_hw_read(0x04, 4) & 4));
+
+    pn_mem_shutdown();
+    if (failures) return 1;
+    puts("IOS HLE: IPC, /dev/di, NAND, SYSCONF, /dev/es OK");
+    return 0;
+}

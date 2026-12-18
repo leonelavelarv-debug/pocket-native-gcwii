@@ -15,6 +15,7 @@
 #include "hw.h"
 #include "../cpu/pn_mem.h"
 #include "../cpu/pn_run.h"
+#include "../wii/ios.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -100,6 +101,7 @@ void pn_events_advance(CPUState* ctx) {
         if (cfg.vi_frame) cfg.vi_frame();
     }
     if (next_ai && cycles >= next_ai) ai_dma_done();
+    if (cfg.wii) ios_tick();
 
     if (!(ctx->msr & 0x8000u)) return; /* MSR[EE] apagado */
     uint32_t mask = rd32(B_PI, 0x04);
@@ -242,6 +244,7 @@ uint32_t pn_mmio_read(uint32_t ea, unsigned size) {
     unsigned off;
     int b = block_of(ea, &off);
     if (b < 0) return 0;
+    if (b == B_HW) return cfg.wii ? ios_hw_read(off, size) : 0;
     /* registros que se calculan al leer */
     switch (b) {
     case B_PI:
@@ -298,6 +301,7 @@ void pn_mmio_write(uint32_t ea, uint32_t v, unsigned size) {
     unsigned off;
     int b = block_of(ea, &off);
     if (b < 0) return;
+    if (b == B_HW) { if (cfg.wii) ios_hw_write(off, v, size); return; }
     uint32_t aligned = off & ~3u;
     uint32_t before = rd32(b, aligned);
     for (unsigned i = 0; i < size; i++) regs[b][off + i] = (uint8_t)(v >> (8 * (size - 1 - i)));

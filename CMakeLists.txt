@@ -16,6 +16,9 @@ endif()
 
 set(PN_DOLRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/DolRecomp" CACHE PATH "DolRecomp parcheado")
 set(PN_GAME_DIR "" CACHE PATH "Carpeta generated/ de DolRecomp para un juego")
+set(PN_GAME_HEADER "generated.h" CACHE STRING "Encabezado que incluyen los chunks del DOL")
+set(PN_REL_DIR "" CACHE PATH "Carpeta generated/rels/ de DolRecomp (juegos con RELs)")
+set(PN_REL_GLUE "" CACHE PATH "Salida de kit/pnwii.py relglue")
 set(PN_TARGET "native" CACHE STRING "native | h700 (Cortex-A53 de la RG35XX H)")
 option(PN_FAST_FLOAT "Conversiones de float con fcvt (ver runtime/cpu/pn_float.h)" ON)
 option(PN_BUILD_TESTS "Pruebas" ON)
@@ -44,8 +47,10 @@ add_library(pn_core STATIC
   runtime/gx/gx_shader.c
   runtime/hw/disc.c
   runtime/hw/boot.c
+  runtime/hle/hle.c
+  runtime/hle/rel_find.c
   ${PN_DOLRECOMP_DIR}/src/cpu/cpu.c)
-target_include_directories(pn_core PUBLIC runtime runtime/cpu runtime/gx runtime/hw ${PN_DOLRECOMP_DIR}/src)
+target_include_directories(pn_core PUBLIC runtime runtime/cpu runtime/gx runtime/hw runtime/hle runtime/wii ${PN_DOLRECOMP_DIR}/src)
 target_link_libraries(pn_core PUBLIC m)
 if(PN_FAST_FLOAT)
   target_compile_definitions(pn_core PUBLIC PN_FAST_FLOAT=1)
@@ -53,7 +58,7 @@ endif()
 
 # hw.c define pn_mmio_* y los eventos: va aparte para que las pruebas puedan
 # usar sus propios registros falsos
-add_library(pn_hw STATIC runtime/hw/hw.c)
+add_library(pn_hw STATIC runtime/hw/hw.c runtime/wii/ios.c)
 target_link_libraries(pn_hw PUBLIC pn_core)
 
 # ---- el juego ----------------------------------------------------------------------
@@ -64,10 +69,22 @@ if(PN_GAME_DIR)
   file(GLOB PN_CHUNKS "${PN_GAME_DIR}/chunks/*.c")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/glue.c"
     "/* generado: une el código de DolRecomp con el runtime */\n"
-    "#include \"generated.h\"\n#include \"pn_run.h\"\n"
-    "PnFunction pn_game_find(u32 a) { return (PnFunction)dolrecomp_find_original(a); }\n")
-  add_library(pn_game OBJECT ${PN_CHUNKS} "${CMAKE_CURRENT_BINARY_DIR}/glue.c")
-  target_include_directories(pn_game PRIVATE ${PN_GAME_DIR} runtime/cpu ${PN_DOLRECOMP_DIR}/src)
+    "#include \"${PN_GAME_HEADER}\"\n#include \"pn_run.h\"\n"
+    "PnFunction pn_rel_lookup(u32 a);\n"
+    "PnFunction pn_game_find(u32 a) {\n"
+    "    PnFunction f = (PnFunction)dolrecomp_find_original(a);\n"
+    "    return f ? f : pn_rel_lookup(a);\n}\n")
+  set(PN_REL_SOURCES "")
+  if(PN_REL_DIR AND PN_REL_GLUE)
+    file(GLOB PN_REL_CHUNKS "${PN_REL_DIR}/*/chunks/*.c")
+    file(GLOB PN_REL_GLUE_SRC "${PN_REL_GLUE}/*.c")
+    set(PN_REL_SOURCES ${PN_REL_CHUNKS} ${PN_REL_GLUE_SRC})
+  endif()
+  add_library(pn_game OBJECT ${PN_CHUNKS} ${PN_REL_SOURCES} "${CMAKE_CURRENT_BINARY_DIR}/glue.c")
+  target_include_directories(pn_game PRIVATE ${PN_GAME_DIR} runtime runtime/cpu ${PN_DOLRECOMP_DIR}/src)
+  if(PN_REL_DIR)
+    target_include_directories(pn_game PRIVATE ${PN_REL_DIR})
+  endif()
   target_compile_definitions(pn_game PRIVATE "DOLRECOMP_CPU_HEADER=\"pn_cpu.h\"")
   if(PN_FAST_FLOAT)
     target_compile_definitions(pn_game PRIVATE PN_FAST_FLOAT=1)
@@ -104,6 +121,23 @@ if(PN_BUILD_TESTS)
   add_executable(test_gx tests/test_gx.c)
   target_link_libraries(test_gx PRIVATE pn_core)
   add_test(NAME gx COMMAND test_gx)
+
+  add_executable(test_ios tests/test_ios.c runtime/wii/ios.c)
+  target_link_libraries(test_ios PRIVATE pn_core)
+  add_test(NAME ios COMMAND test_ios)
+
+  add_executable(test_wiimote tests/test_wiimote.c)
+  target_link_libraries(test_wiimote PRIVATE pn_core)
+  add_test(NAME wiimote COMMAND test_wiimote)
+
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_FOUND)
+    add_test(NAME sigscan COMMAND ${Python3_EXECUTABLE} -I ${T}/test_sigscan.py)
+    if(EXISTS "${PN_DOLRECOMP_DIR}/build/dolrecomp")
+      add_test(NAME rels_pipeline COMMAND sh ${T}/test_rel_pipeline.sh "${PN_DOLRECOMP_DIR}/build/dolrecomp"
+               ${CMAKE_CURRENT_SOURCE_DIR} "${PN_DOLRECOMP_DIR}/src")
+    endif()
+  endif()
 
   add_executable(test_disc_boot tests/test_disc_boot.c)
   target_link_libraries(test_disc_boot PRIVATE pn_core)

@@ -98,6 +98,38 @@ traducida por la FST.
      las copias a XFB se presentan directamente (encajadas a 4:3);
    - `glInvalidateFramebuffer` en la pantalla antes de presentar.
 
+## Wii (runtime/wii, runtime/hle)
+
+**IOS por IPC** (`ios.c`): el juego escribe la dirección de una petición en
+HW_IPC_PPCMSG y pone X1; se acusa al momento (Y2) y la respuesta llega en el
+siguiente tick (Y1), con la interrupción de IPC por Hollywood y PI.
+`/dev/di` lee la partición ya extraída (sin AES), `/dev/fs` y las rutas de
+NAND van a `data/<ID>/nand/`, que trae SYSCONF y setting.txt por defecto;
+`/dev/es` da el ID del título; el Bluetooth se abre y nunca responde.
+
+**Ganchos** (parche 0002 de DolRecomp): en las direcciones de
+`hooks.txt`, el código generado pregunta primero a `dolrecomp_host_hook`;
+si el runtime hace la función, pone `pc = lr` y vuelve.
+
+**RELs en dirección fija** (`hle.c`, `kit/pnwii.py`):
+
+```
+ rels.arc ─u8─► *.rel ─DolRecomp --rel-base 0x84000000─► C compilado en 0x84xxxxxx
+     │                                   │ (bases en el registro)
+     └───────── pnwii.py relpack ◄───────┘ imágenes reubicadas -> rels.bin
+ juego: carga el REL en su montón y llama a OSLink(info, bss)
+ HLE:   copia la imagen a su base fija, borra el BSS, deja el encabezado del
+        juego con direcciones fijas y lo encadena a la lista de módulos
+```
+
+La zona 0x84000000+ (física 0x04000000) no existe en la Wii: se mapea sin
+reservar memoria y solo ocupa RAM lo que el juego tiene cargado.
+
+**Mando**: `KPADReadEx`/`KPADRead`/`WPADProbe`/`KPADGetMplsStatus` devuelven
+un Wiimote + MotionPlus + Nunchuk hechos con el mando: la pose del Wiimote
+sigue al stick derecho con suavizado, y su derivada es la velocidad angular
+de la MotionPlus (un movimiento rápido = un tajo).
+
 ## Presupuesto en la H700
 
 | Recurso | Uso |
@@ -108,6 +140,6 @@ traducida por la FST.
 
 ## Lo que NO hace todavía (honesto)
 
-Ver ROADMAP.md: HLE de AX (audio), IOS para Wii (DI/FS/ES por IPC, Wiimote),
-carga de RELs, TEV indirecto, mipmaps, logic ops, copias del EFB a RAM,
-saltar bucles ociosos.
+Ver ROADMAP.md: HLE de AX (audio), TEV indirecto, mipmaps, logic ops,
+copias del EFB a RAM, saltar bucles ociosos. Y, sobre todo, la primera
+prueba en la consola.

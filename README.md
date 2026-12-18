@@ -12,7 +12,7 @@ para 3DS: todo lo pesado en la PC, solo lo indispensable en la consola.
 
 > No trae código, datos ni shaders de Nintendo. Necesitas tu propio disco.
 
-## Estado (0.1.0)
+## Estado (0.2.0)
 
 Base completa y probada en la PC; **todavía sin juego comercial arrancado**.
 Ver [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -23,8 +23,9 @@ Ver [docs/ROADMAP.md](docs/ROADMAP.md).
 | Hardware de GameCube (PI, VI, PE, SI, DI, AI, DSP, EXI) | ✅ fase 1 |
 | GPU: FIFO, vértices, texturas, TEV→GLSL ES, GLES 3.0 | ✅ fase 1 (sin TEV indirecto ni mipmaps) |
 | Disco: ISO de GC, carpeta extraída de GC/Wii | ✅ |
+| Wii: IOS (disco, NAND, SYSCONF), RELs en dirección fija, Wiimote/Nunchuk/MotionPlus sintéticos | ✅ 0.2.0 |
+| Zelda Skyward Sword (SOUP01): perfil, controles, búsqueda de funciones | ✅ listo para la primera prueba |
 | Audio (AX) | ⏳ fase 3 |
-| Wii (IOS, Wiimote) | ⏳ fase 4 |
 
 ## Por qué es rápido en la H700
 
@@ -44,7 +45,7 @@ En WSL (Ubuntu) con Docker Desktop:
 ```bash
 kit/fetch-deps.sh                                   # DolRecomp + parche
 kit/build-game.sh "/mnt/c/juegos/MiJuego.iso"       # GameCube
-kit/build-game.sh /mnt/c/juegos/SOUP01 --wii        # Wii (carpeta extraída)
+kit/build-game.sh /mnt/c/juegos/SOUP01 --wii        # Skyward Sword (carpeta extraída)
 ```
 
 Copia `out/ports/*` a la carpeta `ports` de la tarjeta y tu disco a
@@ -57,6 +58,7 @@ Copia `out/ports/*` a la carpeta `ports` de la tarjeta y tu disco a
 - [docs/ARQUITECTURA.md](docs/ARQUITECTURA.md): cómo funciona
 - [docs/ROADMAP.md](docs/ROADMAP.md): qué falta
 - [docs/COMPILAR.md](docs/COMPILAR.md): compilar, probar y subir
+- [titles/SOUP01/LEEME.md](titles/SOUP01/LEEME.md): Skyward Sword, controles y qué esperar
 
 ## Licencia
 

@@ -14,6 +14,10 @@ power=performance
 if [ -f "$data/profile.conf" ]; then
     s=$(sed -n 's/^scale *= *//p' "$data/profile.conf"); [ -n "$s" ] && scale="$s"
     p=$(sed -n 's/^power *= *//p' "$data/profile.conf"); [ -n "$p" ] && power="$p"
+    # líneas PN_ALGO=valor: ajustes del runtime (idioma, MotionPlus...)
+    while IFS='=' read -r k v; do
+        case "$k" in PN_*) export "$k=$v" ;; esac
+    done < <(grep -E '^PN_[A-Z_]+=' "$data/profile.conf" | tr -d ' \r')
 fi
 args=(--scale "$scale" --data "$data")
 [ "$wii" = 1 ] && args+=(--wii)
