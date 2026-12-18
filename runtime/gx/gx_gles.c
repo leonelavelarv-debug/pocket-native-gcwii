@@ -56,8 +56,12 @@ typedef struct Program {
     uint64_t hash;
     PnShaderKey key;
     GLuint prog;
+    int failed; /* no compiló: se recuerda para no recompilar en cada dibujo */
 } Program;
-#define PROG_CAP 4096
+#ifndef PN_PROG_CAP
+#define PN_PROG_CAP 4096 /* las pruebas la bajan para llenar la tabla */
+#endif
+#define PROG_CAP PN_PROG_CAP
 static Program programs[PROG_CAP];
 static unsigned program_count;
 static FILE* precache_list;
@@ -130,9 +134,15 @@ static void save_binary(GLuint prog, uint64_t hash) {
 
 static GLuint build_program(const PnShaderKey* key, uint64_t hash) {
     GLuint prog = glCreateProgram();
-    if (!load_binary(prog, hash)) {
+    int from_cache = load_binary(prog, hash);
+    if (from_cache) pn_gpu_stats.programs_loaded++;
+    if (!from_cache) {
         static char vs[1 << 16], fs[1 << 16];
-        if (!pn_shader_vertex(key, vs, sizeof vs) || !pn_shader_fragment(key, fs, sizeof fs)) return 0;
+        if (!pn_shader_vertex(key, vs, sizeof vs) || !pn_shader_fragment(key, fs, sizeof fs)) {
+            pn_gpu_stats.program_failures++;
+            glDeleteProgram(prog);
+            return 0;
+        }
         GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
         glAttachShader(prog, v);
         glAttachShader(prog, f);
@@ -148,6 +158,7 @@ static GLuint build_program(const PnShaderKey* key, uint64_t hash) {
             glGetProgramInfoLog(prog, sizeof log, NULL, log);
             fprintf(stderr, "gx_gles: programa no enlaza:\n%s\n", log);
             glDeleteProgram(prog);
+            pn_gpu_stats.program_failures++;
             return 0;
         }
         save_binary(prog, hash);
@@ -168,19 +179,36 @@ static GLuint build_program(const PnShaderKey* key, uint64_t hash) {
     return prog;
 }
 
+/* Tabla llena (3/4 de PROG_CAP): antes devolvía NULL para siempre y el
+ * dibujo seguía con el programa anterior. Ahora se vacía entera y se vuelve
+ * a llenar con lo que se use; la caché de binarios en disco hace que
+ * recargar sea barato. Queda anotado en el registro. */
+static void program_table_flush(void) {
+    glUseProgram(0);
+    for (unsigned i = 0; i < PROG_CAP; i++)
+        if (programs[i].prog) glDeleteProgram(programs[i].prog);
+    memset(programs, 0, sizeof programs);
+    pn_gpu_stats.program_table_flushes++;
+    fprintf(stderr, "gx_gles: tabla de programas llena (%u): se vacía y se recarga desde la caché\n", program_count);
+    program_count = 0;
+}
+
 static Program* get_program(const PnShaderKey* key) {
     uint64_t h = pn_shader_key_hash(key);
     unsigned slot = (unsigned)h & (PROG_CAP - 1);
     for (unsigned probe = 0; probe < PROG_CAP; probe++, slot = (slot + 1) & (PROG_CAP - 1)) {
         Program* p = &programs[slot];
-        if (p->prog && p->hash == h && memcmp(&p->key, key, sizeof *key) == 0) return p;
-        if (!p->prog) {
-            if (program_count >= PROG_CAP * 3 / 4) return NULL;
+        if ((p->prog || p->failed) && p->hash == h && memcmp(&p->key, key, sizeof *key) == 0) return p->failed ? NULL : p;
+        if (!p->prog && !p->failed) {
+            if (program_count >= PROG_CAP * 3 / 4) {
+                program_table_flush();
+                return get_program(key); /* tabla vacía: ahora sí hay sitio */
+            }
             p->prog = build_program(key, h);
-            if (!p->prog) return NULL;
             p->hash = h;
             p->key = *key;
             program_count++;
+            if (!p->prog) { p->failed = 1; return NULL; }
             if (precache_list) { fwrite(key, sizeof *key, 1, precache_list); fflush(precache_list); }
             return p;
         }
@@ -204,7 +232,9 @@ int gx_gles_precache(void (*progress)(int, int)) {
         precache_list = NULL; /* no volver a anotar lo que ya está */
         get_program(&k);
         precache_list = keep;
-        if (progress) progress(++done, total);
+        pn_gpu_stats.precache_keys++;
+        ++done; /* antes solo contaba si había función de progreso */
+        if (progress) progress(done, total);
     }
     fclose(f);
     return done;
@@ -219,6 +249,7 @@ typedef struct TexEntry {
     size_t bytes;
     int from_efb;
     uint64_t ram_hash; /* copias del EFB: huella de la RAM de destino al copiar */
+    uint32_t tlut_gen; /* con paleta: generación de TLUT con la que se comprobó */
     uint32_t ram_len;
 } TexEntry;
 #define TEX_CAP 2048
@@ -371,10 +402,16 @@ static GLuint bind_texture(unsigned map) {
         if (!src) return 0;
         int same_shape = e->tex && e->addr == addr && e->fmt == fmt && e->w == w && e->h == h && e->tlut_key == tlut_key;
         uint64_t hash = e->hash;
-        if (!same_shape || e->checked_frame != gx.frame) {
-            /* se rehace el hash a lo más una vez por cuadro */
+        /* se rehace el hash a lo más una vez por cuadro, o enseguida si se
+         * cargó otra paleta (antes un cambio de paleta esperaba al cuadro
+         * siguiente, y en C14X2 solo se miraban 256 de sus 16384 entradas) */
+        if (!same_shape || e->checked_frame != gx.frame || (paletted && e->tlut_gen != gx.tlut_gen)) {
             hash = gx_hash64(src, gsize, fmt);
-            if (paletted) hash ^= gx_hash64(gx.tmem + tlut_off, fmt == GX_TF_C4 ? 32 : 512, 7);
+            if (paletted) {
+                uint32_t pal = fmt == GX_TF_C4 ? 32u : fmt == GX_TF_C8 ? 512u : 32768u;
+                if (tlut_off + pal > sizeof(gx.tmem)) pal = (uint32_t)sizeof(gx.tmem) - tlut_off;
+                hash ^= gx_hash64(gx.tmem + tlut_off, pal, 7);
+            }
         }
         if (!same_shape || hash != e->hash) {
             if (e->tex && !same_shape) tex_free(e);
@@ -405,6 +442,7 @@ static GLuint bind_texture(unsigned map) {
         }
         e->hash = hash;
         e->checked_frame = gx.frame;
+        e->tlut_gen = gx.tlut_gen;
         e->used_frame = gx.frame;
     }
     /* muestreo: sin mipmaps por ahora (fase 2); filtro según MODE0 */
@@ -693,7 +731,7 @@ static void write_indices(uint16_t* o, unsigned prim, unsigned n, unsigned b) {
     }
 }
 
-static void bind_state_for_draw(const GxDraw* d) {
+static int bind_state_for_draw(const GxDraw* d) {
     if (gx.dirty & (GX_DIRTY_MATRICES | GX_DIRTY_LIGHTS | GX_DIRTY_VIEWPORT | GX_DIRTY_TEXGEN)) vsu_dirty = 1;
     if (vsu_dirty) { update_vs_uniforms(); vsu_dirty = 0; }
     if (psu_dirty) { update_ps_uniforms(); psu_dirty = 0; }
@@ -702,7 +740,12 @@ static void bind_state_for_draw(const GxDraw* d) {
     PnShaderKey key;
     pn_shader_key_from_state(&gx, d->fmt, &key);
     Program* p = get_program(&key);
-    if (p) glUseProgram(p->prog);
+    if (!p) {
+        /* sin programa (no compiló): mejor no dibujar que dibujar con el de antes */
+        pn_gpu_stats.draws_without_program++;
+        return 0;
+    }
+    glUseProgram(p->prog);
     /* texturas de las etapas que las usan */
     unsigned stages = GX_BITS(gx.bp[0], 10, 4) + 1;
     unsigned used = 0;
@@ -714,6 +757,7 @@ static void bind_state_for_draw(const GxDraw* d) {
     for (unsigned m = 0; m < 8; m++)
         if (used & (1u << m)) bind_texture(m);
     gx.dirty = 0;
+    return 1;
 }
 
 static int same_format(const GxHostFormat* a, const GxHostFormat* b) {
@@ -734,7 +778,7 @@ static void gles_draw(const GxDraw* d) {
                ((size_t)batch.indices + nidx) * 2 <= IBO_SIZE;
     if (!join) {
         flush_batch();
-        bind_state_for_draw(d);
+        if (!bind_state_for_draw(d)) return; /* sin programa: este dibujo no se hace */
         batch.active = 1;
         batch.cls = cls;
         batch.fmt = *d->fmt;

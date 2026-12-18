@@ -26,8 +26,10 @@
 #include "hle.h"
 #include "../cpu/pn_mem.h"
 #include "../cpu/pn_gp.h"
+#include "../cpu/pn_run_ext.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -119,24 +121,43 @@ static int hle_os_link(CPUState* c) {
     uint32_t bss = align_up(r->base + r->fix_size, r->bss_align ? r->bss_align : 4);
     memset(pn_host(bss), 0, r->bss_size);
 
-    /* el encabezado del juego, como lo deja OSLink, pero con direcciones fijas */
-    uint32_t nsec = R32(m + 0x0C), info = R32(m + 0x10);
-    if (info < 0x80000000u) { info += m; W32(m + 0x10, info); }
+    /* El encabezado del juego, como lo deja OSLink, pero con direcciones fijas.
+     * Los desplazamientos salen SIEMPRE de la copia original (r->data, la
+     * cabecera tal cual viene en el archivo), no de lo que haya en m: antes se
+     * decidía "desplazamiento o ya absoluto" con 0x80000000, y en la ventana
+     * baja (0x7F...) las direcciones absolutas quedaban por debajo, así que
+     * OSLink -> OSUnlink -> OSLink las volvía a desplazar. Ahora reenlazar da
+     * siempre el mismo resultado. */
+    const uint8_t* h = r->data;
+    uint32_t nsec = be32(h + 0x0C), info_off = be32(h + 0x10);
+    if ((uint64_t)info_off + 8ull * nsec > r->size) {
+        fprintf(stderr, "hle: cabecera del REL %u fuera de su imagen\n", id);
+        c->gpr[3] = 0;
+        return 1;
+    }
+    uint32_t info = m + info_off;
+    W32(m + 0x0C, nsec);
+    W32(m + 0x10, info);
     uint32_t bss_cursor = bss;
     for (uint32_t s = 0; s < nsec; s++) {
-        uint32_t e = info + 8 * s, off = R32(e), size = R32(e + 4);
-        if (off >= 0x80000000u) continue; /* ya absoluto */
+        uint32_t off = be32(h + info_off + 8 * s), size = be32(h + info_off + 8 * s + 4);
+        uint32_t e = info + 8 * s;
+        W32(e + 4, size);
         if (off) W32(e, (r->base + (off & ~1u)) | (off & 1u));
         else if (size) { W32(e, bss_cursor); bss_cursor = align_up(bss_cursor + size, r->bss_align ? r->bss_align : 4); }
+        else W32(e, 0);
     }
-    if (R32(m + 0x14) && R32(m + 0x14) < 0x80000000u) W32(m + 0x14, R32(m + 0x14) + m); /* nombre */
-    if (R32(m + 0x24) < 0x80000000u) W32(m + 0x24, R32(m + 0x24) + m);                  /* reubicaciones */
-    if (R32(m + 0x28) < 0x80000000u) W32(m + 0x28, R32(m + 0x28) + m);                  /* importaciones */
-    for (int k = 0; k < 3; k++) { /* prólogo, epílogo, no resuelto */
-        uint8_t sec = *pn_host(m + 0x30 + (uint32_t)k);
-        uint32_t fn = R32(m + 0x34 + 4u * (uint32_t)k);
-        if (sec && fn < 0x80000000u) W32(m + 0x34 + 4u * (uint32_t)k, (R32(info + 8u * sec) & ~1u) + fn);
+    uint32_t name = be32(h + 0x14), relo = be32(h + 0x24), imp = be32(h + 0x28);
+    W32(m + 0x14, name ? name + m : 0); /* nombre */
+    W32(m + 0x24, relo + m);            /* reubicaciones */
+    W32(m + 0x28, imp + m);             /* importaciones */
+    for (int k = 0; k < 3; k++) {       /* prólogo, epílogo, no resuelto */
+        uint8_t sec = h[0x30 + k];
+        uint32_t fn = be32(h + 0x34 + 4u * (uint32_t)k);
+        if (sec && sec < nsec) W32(m + 0x34 + 4u * (uint32_t)k, (R32(info + 8u * sec) & ~1u) + fn);
+        else W32(m + 0x34 + 4u * (uint32_t)k, fn);
     }
+    pn_lookup_invalidate(r->base, r->fix_size); /* el despachador no se fía de lo de antes */
     /* a la lista de módulos del SO (OSUnlink y el depurador la recorren) */
     uint32_t tail = R32(OS_MODULE_TAIL);
     W32(m + 4, 0);
@@ -149,6 +170,8 @@ static int hle_os_link(CPUState* c) {
 
 static int hle_os_unlink(CPUState* c) {
     uint32_t m = c->gpr[3], next = R32(m + 4), prev = R32(m + 8);
+    RelImage* r = rel_by_id(R32(m));
+    if (r) pn_lookup_invalidate(r->base, r->fix_size);
     if (prev) W32(prev + 4, next); else W32(OS_MODULE_HEAD, next);
     if (next) W32(next + 8, prev); else W32(OS_MODULE_TAIL, prev);
     c->gpr[3] = 1;
@@ -156,26 +179,21 @@ static int hle_os_unlink(CPUState* c) {
 }
 
 /* ============================================================ mando de Wii */
-/* La entrada la escribe el hilo principal y la lee el del CPU: seqlock para
- * que una lectura nunca mezcle la mitad de un sondeo con la del siguiente. */
+/* La entrada la escribe el hilo principal y la lee el del CPU. Un mutex: se
+ * toma una vez por sondeo y una por lectura de KPAD, coste despreciable, y a
+ * diferencia del seqlock con memcpy no es una carrera de datos en C. */
 static PnWiiInput input;
-static _Atomic unsigned input_seq;
+static pthread_mutex_t input_lock = PTHREAD_MUTEX_INITIALIZER;
 static PnMplsTuning tune = {0.9f, 0.7f, 0.45f, 9.55f, {0, 1, 2}, {1.f, 1.f, 1.f}};
 void hle_set_wii_input(const PnWiiInput* in) {
-    unsigned s0 = atomic_load_explicit(&input_seq, memory_order_relaxed);
-    atomic_store_explicit(&input_seq, s0 + 1, memory_order_relaxed); /* impar: escribiendo */
-    atomic_thread_fence(memory_order_release);
-    memcpy(&input, in, sizeof *in);
-    atomic_store_explicit(&input_seq, s0 + 2, memory_order_release);
+    pthread_mutex_lock(&input_lock);
+    input = *in;
+    pthread_mutex_unlock(&input_lock);
 }
 static void read_input(PnWiiInput* out) {
-    for (;;) {
-        unsigned s0 = atomic_load_explicit(&input_seq, memory_order_acquire);
-        if (s0 & 1) continue;
-        memcpy(out, &input, sizeof *out);
-        atomic_thread_fence(memory_order_acquire);
-        if (atomic_load_explicit(&input_seq, memory_order_relaxed) == s0) return;
-    }
+    pthread_mutex_lock(&input_lock);
+    *out = input;
+    pthread_mutex_unlock(&input_lock);
 }
 void hle_set_mpls_tuning(const PnMplsTuning* t) { tune = *t; }
 

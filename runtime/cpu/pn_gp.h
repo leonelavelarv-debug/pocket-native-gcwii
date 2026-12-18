@@ -27,6 +27,9 @@ typedef struct PnGpStats { uint64_t sync, mmio, latency, flushes; } PnGpStats;
 extern PnGpStats pn_gp_stats;
 static inline int pn_gp_pending(void) { return pn_gp.wp != pn_gp.start; }
 
+/* ¿[phys, phys+len) cae entero en una zona extra mapeada (RELs)? */
+int pn_mem_extra_contains(uint32_t phys, uint32_t len);
+
 /* errores de pn_mem_map_extra (0 = bien) */
 enum { PN_MAP_EINVAL = -1, PN_MAP_ERANGE = -2, PN_MAP_EOVERLAP = -3, PN_MAP_EMMAP = -4 };
 

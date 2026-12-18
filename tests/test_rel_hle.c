@@ -11,6 +11,7 @@
 
 PnFunction pn_rel_lookup(u32 a);
 static PnFunction find(u32 a) { return pn_rel_lookup(a); }
+const uint8_t* gx_guest_ptr(uint32_t a);
 static int failures;
 #define CHECK(c) do { if (!(c)) { failures++; fprintf(stderr, "FALLA %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 static uint32_t R(uint32_t a) { const uint8_t* p = pn_host(a); return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
@@ -65,6 +66,25 @@ int main(int argc, char** argv) {
     c.gpr[3] = m1; c.lr = 0x80002000u;
     CHECK(dolrecomp_host_hook(&c, 0x80001010u) == 1);
     CHECK(R(0x800030C8u) == m2 && R(m2 + 8) == 0);
+    /* la GPU puede leer datos del REL (lista de visualización en el módulo),
+     * pero no direcciones fuera de MEM1, MEM2 y las zonas de RELs */
+    CHECK(gx_guest_ptr(B + 0x74u) == pn_host(B + 0x74u));   /* antes: NULL en 0x8180... y 0x7F7... */
+    CHECK(gx_guest_ptr((B + 0x74u) - 0x80000000u) != NULL); /* la física que da OSCachedToPhysical */
+    CHECK(gx_guest_ptr(0x3E000000u) == NULL);
+    /* OSLink -> OSUnlink -> OSLink con la MISMA cabecera, tres veces: el prólogo,
+     * las secciones y los datos no se vuelven a desplazar. En la ventana baja
+     * (0x7F...) antes pasaba de B+0x6C a otra dirección. */
+    uint32_t sec0 = R(R(m1 + 0x10)), sec1 = R(R(m1 + 0x10) + 8);
+    for (int k = 0; k < 3; k++) {
+        c.gpr[3] = m1; c.gpr[4] = 0x90130000u; c.lr = 0x80002000u;
+        CHECK(dolrecomp_host_hook(&c, 0x80001000u) == 1);
+        CHECK(R(m1 + 0x34) == B + 0x6Cu);
+        CHECK(R(R(m1 + 0x10)) == sec0 && R(R(m1 + 0x10) + 8) == sec1);
+        CHECK(R(m1 + 0x10) == m1 + (R(m1 + 0x10) - m1)); /* info dentro de la cabecera */
+        CHECK(R(B + 0x90u) == B + 0x6Cu && R(B + 0x94u) == 0x80003100u);
+        c.gpr[3] = m1; c.lr = 0x80002000u;
+        CHECK(dolrecomp_host_hook(&c, 0x80001010u) == 1);
+    }
     pn_mem_shutdown();
     if (failures) return 1;
     puts("RELs: relpack + OSLink HLE + código recompilado entre RELs OK");

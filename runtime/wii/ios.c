@@ -63,30 +63,76 @@ int ios_irq_pending(void) { return (irq_flag & irq_mask & IRQ_IPC) != 0; }
 
 /* ---- descriptores -------------------------------------------------------------- */
 enum { D_FREE, D_DI, D_FS, D_ES, D_STM_IMM, D_STM_EVT, D_NULL_HOLD, D_FILE };
-typedef struct Fd { int kind; FILE* f; char host[1200]; long size; int written, error; } Fd;
+typedef struct Fd {
+    int kind; FILE* f; char host[1200]; long size; int written, error;
+    int bad; uint32_t bad_from, bad_to, covered; /* tramo fallido pendiente y cuánto se rehízo */
+} Fd;
 
-/* Archivos que se cerraron tras un error de escritura (SD llena, E/S).
+/* Archivos con escrituras fallidas (SD llena, E/S).
  * Un juego guarda en un temporal y luego lo renombra sobre la partida: si el
  * temporal quedó a medias, ese Rename tiene que fallar y la partida anterior
- * quedarse como estaba, aunque el juego no mire el resultado del Write. */
-#define POISON_MAX 16
-static char poisoned[POISON_MAX][1200];
-static void poison_set(const char* host, int bad) {
-    int free_slot = -1;
-    for (int i = 0; i < POISON_MAX; i++) {
-        if (poisoned[i][0] && strcmp(poisoned[i], host) == 0) {
-            if (!bad) poisoned[i][0] = 0;
-            return;
-        }
-        if (!poisoned[i][0] && free_slot < 0) free_slot = i;
+ * quedarse como estaba, aunque el juego no mire el resultado del Write.
+ * La marca recuerda el TRAMO que falló [desde, hasta) y solo se borra cuando
+ * escrituras correctas lo cubren entero (antes bastaba con cerrar tras una
+ * escritura buena de 1 byte) o cuando el archivo se borra o se crea de nuevo.
+ * Vive junto al archivo, en <archivo>.pnbad: sobrevive a un reinicio y no
+ * tiene límite de entradas. ReadDir no la enseña al juego. */
+#define BAD_SUFFIX ".pnbad"
+static void bad_path(const char* host, char* out, size_t n) { snprintf(out, n, "%s" BAD_SUFFIX, host); }
+static int bad_load(const char* host, uint32_t* from, uint32_t* to) {
+    char bp[1300];
+    bad_path(host, bp, sizeof bp);
+    FILE* f = fopen(bp, "r");
+    if (!f) return 0;
+    unsigned a = 0, b = 0xFFFFFFFFu;
+    int n = fscanf(f, "%u %u", &a, &b);
+    fclose(f);
+    *from = a;
+    *to = n == 2 ? b : 0xFFFFFFFFu; /* ilegible: todo el archivo */
+    return 1;
+}
+static void bad_store(const char* host, int bad, uint32_t from, uint32_t to) {
+    char bp[1300];
+    bad_path(host, bp, sizeof bp);
+    if (!bad) { remove(bp); return; }
+    FILE* f = fopen(bp, "w");
+    if (!f) return;
+    fprintf(f, "%u %u\n", from, to);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+}
+/* Copia en memoria del tramo exacto (la de disco puede no caber con la SD
+ * llena). Si tras reiniciar el tramo es ilegible, basta con rehacer el
+ * archivo entero desde el inicio hasta su tamaño. */
+#define BAD_MEM 32
+static struct { char host[1200]; uint32_t from, to; int used; } bad_mem[BAD_MEM];
+static void bad_mem_set(const char* host, int bad, uint32_t from, uint32_t to) {
+    int slot = -1;
+    for (int i = 0; i < BAD_MEM; i++) {
+        if (bad_mem[i].used && strcmp(bad_mem[i].host, host) == 0) { slot = i; break; }
+        if (!bad_mem[i].used && slot < 0) slot = i;
     }
-    if (bad) snprintf(poisoned[free_slot >= 0 ? free_slot : 0], sizeof poisoned[0], "%s", host);
+    if (slot < 0) slot = 0;
+    if (!bad) { if (bad_mem[slot].used && strcmp(bad_mem[slot].host, host) == 0) bad_mem[slot].used = 0; return; }
+    snprintf(bad_mem[slot].host, sizeof bad_mem[slot].host, "%s", host);
+    bad_mem[slot].from = from; bad_mem[slot].to = to; bad_mem[slot].used = 1;
 }
-static int poison_has(const char* host) {
-    for (int i = 0; i < POISON_MAX; i++)
-        if (poisoned[i][0] && strcmp(poisoned[i], host) == 0) return 1;
-    return 0;
+static int bad_get(const char* host, uint32_t* from, uint32_t* to) {
+    for (int i = 0; i < BAD_MEM; i++)
+        if (bad_mem[i].used && strcmp(bad_mem[i].host, host) == 0) { *from = bad_mem[i].from; *to = bad_mem[i].to; return 1; }
+    return bad_load(host, from, to);
 }
+static void bad_mark(const char* host, int bad, uint32_t from, uint32_t to) {
+    bad_mem_set(host, bad, from, to);
+    bad_store(host, bad, from, to);
+}
+static int poison_has(const char* host) { uint32_t a, b; return bad_get(host, &a, &b); }
+static int ends_with(const char* s, const char* suf) {
+    size_t a = strlen(s), b = strlen(suf);
+    return a >= b && strcmp(s + a - b, suf) == 0;
+}
+
 static Fd fds[32];
 
 static int new_fd(int kind) {
@@ -180,6 +226,7 @@ void ios_init(const char* nand_dir, const char* id, int language) {
     snprintf(nand, sizeof nand, "%s", nand_dir);
     snprintf(game_id, sizeof game_id, "%.6s", id);
     lang = language;
+    memset(bad_mem, 0, sizeof bad_mem); /* como tras apagar: solo queda lo que está en disco */
     mkdir(nand, 0755);
     memset(fds, 0, sizeof fds);
     ppcmsg = armmsg = ctrl = irq_flag = irq_mask = 0;
@@ -220,7 +267,7 @@ static int nand_rename(const char* from, const char* to) {
         return FS_ENOSPC;
     }
     mkdirs_for(to);
-    if (rename(from, to) == 0) { poison_set(to, 0); sync_parent(to); return 0; }
+    if (rename(from, to) == 0) { bad_mark(to, 0, 0, 0); sync_parent(to); return 0; }
     if (errno != EEXIST && errno != ENOTEMPTY && errno != EPERM && errno != EACCES) return FS_EUNKNOWN;
     char bak[1300];
     snprintf(bak, sizeof bak, "%s.pnbak", to);
@@ -246,6 +293,7 @@ static int fs_ioctl(uint32_t cmd, uint32_t in, uint32_t out, uint32_t outlen) {
         mkdirs_for(host);
         if (cmd == 3) return mkdir(host, 0755) == 0 ? 0 : -101;
         { FILE* f = fopen(host, "wb"); if (!f) return -101; fclose(f); }
+        bad_mark(host, 0, 0, 0); /* archivo nuevo: no hereda marcas */
         return 0;
     case 5: return 0; /* SetAttr */
     case 6: { /* GetAttr */
@@ -262,7 +310,7 @@ static int fs_ioctl(uint32_t cmd, uint32_t in, uint32_t out, uint32_t outlen) {
         guest_str(in, p, 64);
         if (nand_path(p, host, sizeof host)) return -101;
         if (remove(host) != 0) return FS_ENOENT;
-        poison_set(host, 0);
+        bad_mark(host, 0, 0, 0);
         return 0;
     case 8: { /* Rename */
         char p2[80], host2[1200];
@@ -293,6 +341,7 @@ static int fs_ioctlv(uint32_t cmd, unsigned nin, unsigned nio, uint32_t vec) {
         struct dirent* e;
         while ((e = readdir(d))) {
             if (e->d_name[0] == '.') continue;
+            if (ends_with(e->d_name, BAD_SUFFIX) || ends_with(e->d_name, ".pnbak")) continue; /* del runtime */
             if (names && n < max) {
                 size_t l = strlen(e->d_name);
                 for (size_t i = 0; i <= l; i++) *pn_host(names + w + (uint32_t)i) = (uint8_t)e->d_name[i];
@@ -385,6 +434,7 @@ static int open_device(const char* path, uint32_t mode) {
     snprintf(fds[fd].host, sizeof fds[fd].host, "%s", host);
     fseek(f, 0, SEEK_END);
     fds[fd].size = ftell(f);
+    if (bad_get(host, &fds[fd].bad_from, &fds[fd].bad_to)) { fds[fd].bad = 1; fds[fd].covered = fds[fd].bad_from; }
     fseek(f, 0, SEEK_SET);
     return fd;
 }
@@ -409,8 +459,18 @@ static int handle(uint32_t a) {
             }
             if (fclose(fd->f) != 0) fd->error = 1;
             fd->f = NULL;
-            if (fd->written) poison_set(fd->host, fd->error); /* bien escrito: deja de estar marcado */
-            if (fd->error) result = FS_ENOSPC;
+            if (fd->error) {
+                if (!fd->bad) { fd->bad = 1; fd->bad_from = 0; fd->bad_to = 0xFFFFFFFFu; }
+                bad_mark(fd->host, 1, fd->bad_from, fd->bad_to);
+                result = FS_ENOSPC;
+            } else if (fd->written) {
+                /* tramo desconocido (marca ilegible): vale haberlo rehecho todo */
+                if (fd->bad && fd->bad_to == 0xFFFFFFFFu) {
+                    struct stat st;
+                    if (stat(fd->host, &st) == 0 && fd->covered >= (uint64_t)st.st_size && fd->bad_from == 0) fd->bad = 0;
+                }
+                bad_mark(fd->host, fd->bad, fd->bad_from, fd->bad_to); /* sigue marcado si no se cubrió */
+            }
         }
         if (fd) fd->kind = D_FREE;
         break;
@@ -419,16 +479,31 @@ static int handle(uint32_t a) {
             uint32_t buf = R32(a + 0x0C), len = R32(a + 0x10);
             if (cmd == 3) result = (int32_t)fread(pn_host(buf), 1, len, fd->f);
             else {
+                long at = ftell(fd->f);
+                uint32_t pos = at < 0 ? 0u : (uint32_t)at;
                 size_t w = fwrite(pn_host(buf), 1, len, fd->f);
                 fd->written = 1;
                 if (w < len || fflush(fd->f) != 0 || ferror(fd->f)) {
                     /* SD llena o error de E/S: no fingir que se escribió. El error
-                     * queda en el descriptor hasta cerrar (y marca el archivo). */
+                     * queda en el descriptor hasta cerrar, y el tramo queda marcado
+                     * en disco ya (por si se corta la corriente). */
                     fd->error = 1;
+                    uint32_t end = pos + len;
+                    if (!fd->bad) { fd->bad = 1; fd->bad_from = pos; fd->bad_to = end; }
+                    else { if (pos < fd->bad_from) fd->bad_from = pos; if (end > fd->bad_to) fd->bad_to = end; }
+                    fd->covered = fd->bad_from;
+                    bad_mark(fd->host, 1, fd->bad_from, fd->bad_to);
                     result = FS_ENOSPC;
-                } else result = fd->error ? FS_ENOSPC : (int32_t)w;
-                long pos = ftell(fd->f);
-                if (pos > fd->size) fd->size = pos;
+                } else {
+                    result = fd->error ? FS_ENOSPC : (int32_t)w;
+                    /* ¿esta escritura rehace el tramo pendiente, sin dejar huecos? */
+                    if (fd->bad && !fd->error && pos <= fd->covered && pos + (uint32_t)w > fd->covered) {
+                        fd->covered = pos + (uint32_t)w;
+                        if (fd->covered >= fd->bad_to) fd->bad = 0;
+                    }
+                }
+                long now_at = ftell(fd->f);
+                if (now_at > fd->size) fd->size = now_at;
             }
         } else result = -4;
         break;

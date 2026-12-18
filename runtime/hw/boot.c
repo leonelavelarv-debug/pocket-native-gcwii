@@ -33,9 +33,17 @@ int boot_game(CPUState* cpu, int wii, PnBootInfo* info) {
     {
         uint32_t ram_end = wii ? 0x94000000u : 0x81800000u, entry = be32(dh + 0xE0);
         int code = 0, entry_ok = 0;
+        int64_t dol_len = disc_extent(dol_off); /* -1: no se sabe (se confía en la cabecera) */
         for (int i = 0; i < 18; i++) {
-            uint32_t addr = be32(dh + 0x48 + 4 * i), size = be32(dh + 0x90 + 4 * i);
+            uint32_t off = be32(dh + 4 * i), addr = be32(dh + 0x48 + 4 * i), size = be32(dh + 0x90 + 4 * i);
             if (!size) continue;
+            /* la sección tiene que estar entera en el archivo: antes un DOL corto
+             * se completaba con ceros y "arrancaba" */
+            if (dol_len >= 0 && (uint64_t)off + size > (uint64_t)dol_len) {
+                fprintf(stderr, "arranque: la sección %d del DOL termina en %u, pero main.dol mide %lld bytes\n",
+                        i, off + size, (long long)dol_len);
+                return -1;
+            }
             int in_ram = (addr >= 0x80000000u && addr + size <= 0x81800000u && addr + size > addr) ||
                          (wii && addr >= 0x90000000u && addr + size <= ram_end && addr + size > addr);
             if (!in_ram) {
@@ -65,6 +73,11 @@ int boot_game(CPUState* cpu, int wii, PnBootInfo* info) {
         }
     }
     uint32_t bss = be32(dh + 0xD8), bss_size = be32(dh + 0xDC);
+    if (bss_size && !((bss >= 0x80000000u && bss + bss_size <= 0x81800000u && bss + bss_size > bss) ||
+                      (wii && bss >= 0x90000000u && bss + bss_size <= 0x94000000u && bss + bss_size > bss))) {
+        fprintf(stderr, "arranque: el BSS del DOL (%08X, %u bytes) está fuera de la RAM\n", bss, bss_size);
+        return -1;
+    }
     /* el bss puede pisar secciones de datos ya cargadas: no borrar esas */
     for (uint32_t a = bss; a < bss + bss_size; a += 4) {
         int inside = 0;
@@ -75,10 +88,20 @@ int boot_game(CPUState* cpu, int wii, PnBootInfo* info) {
         if (!inside) put32(a, 0);
     }
     info->entry = be32(dh + 0xE0);
-    info->text_base = tmin;
-    info->text_size = tmax > tmin ? tmax - tmin : 0;
-    info->text = malloc(info->text_size ? info->text_size : 1);
-    if (info->text) memcpy(info->text, pn_host(tmin), info->text_size);
+    /* cada sección de código por separado: copiar de la primera a la última
+     * eran 256 MiB si había código en MEM1 y en MEM2 */
+    info->nsecs = 0;
+    for (int i = 0; i < 7; i++) {
+        uint32_t addr = be32(dh + 0x48 + 4 * i), size = be32(dh + 0x90 + 4 * i);
+        if (!size || !addr) continue;
+        uint8_t* copy = malloc(size);
+        if (!copy) continue;
+        memcpy(copy, pn_host(addr), size);
+        info->secs[info->nsecs++] = (PnTextSection){addr, size, copy};
+    }
+    info->text_base = info->nsecs ? info->secs[0].addr : 0;
+    info->text_size = info->nsecs ? info->secs[0].size : 0;
+    info->text = info->nsecs ? (uint8_t*)info->secs[0].data : NULL;
 
     /* ---- memoria baja (lo que deja el IPL) ---- */
     memcpy(pn_host(0x80000000u), hdr, 0x20);       /* ID del juego, versión... */
@@ -92,6 +115,17 @@ int boot_game(CPUState* cpu, int wii, PnBootInfo* info) {
     put32(0x800000FCu, wii ? 729000000u : 486000000u);
     put32(0x80000060u, 0x4E800020u);               /* gancho del depurador: blr */
     /* FST arriba de MEM1; el arena termina justo debajo */
+    if (fst_size) {
+        int64_t fl = disc_extent(fst_off);
+        if (fl >= 0 && (uint64_t)fst_size > (uint64_t)fl) {
+            fprintf(stderr, "arranque: boot.bin declara un FST de %u bytes y fst.bin mide %lld\n", fst_size, (long long)fl);
+            return -1;
+        }
+        if (fst_size > 0x00400000u) {
+            fprintf(stderr, "arranque: FST de %u bytes, demasiado grande\n", fst_size);
+            return -1;
+        }
+    }
     uint32_t fst_addr = (0x81800000u - fst_size) & ~31u;
     if (fst_size && disc_read(fst_off, pn_host(fst_addr), fst_size)) {
         fprintf(stderr, "arranque: no se pudo leer el FST\n");

@@ -18,6 +18,7 @@
  * próxima compilación.
  */
 #include "pn_run.h"
+#include "pn_run_ext.h"
 #include "pn_mem.h"
 
 #include <stdio.h>
@@ -32,10 +33,21 @@ typedef struct {
     u32 pc;  /* dirección pedida */
     u32 run; /* dirección con la que se entra a fn (otra si es alias) */
     PnFunction fn;
+    u64 ahash; /* alias: huella de los 32 bytes en pc cuando se resolvió */
 } Slot;
 static Slot cache[CACHE_SIZE];
 
 void pn_lookup_flush(void) { memset(cache, 0, sizeof(cache)); }
+
+void pn_lookup_invalidate(uint32_t ea, uint32_t len) {
+    for (uint32_t a = ea & ~3u; a - (ea & ~3u) < len; a += 4u) {
+        uint32_t keys[2] = {a, a < PN_MEM1_SIZE ? (a | 0x80000000u) : (a & 0x3FFFFFFFu)};
+        for (int k = 0; k < 2; k++) {
+            Slot* s = &cache[(keys[k] >> 2) & (CACHE_SIZE - 1u)];
+            if (s->pc == keys[k]) memset(s, 0, sizeof *s);
+        }
+    }
+}
 
 /* ---- ganchos débiles --------------------------------------------------- */
 __attribute__((weak)) void pn_events_advance(CPUState* ctx) { (void)ctx; }
@@ -59,45 +71,69 @@ static u64 window_hash(const u8* p) {
     return h;
 }
 
-typedef struct { u64 hash; u32 offset; } AliasEntry;
+typedef struct { u64 hash; u32 addr; } AliasEntry;
 static AliasEntry* alias_index;
 static u32 alias_count;
 
 static int alias_cmp(const void* a, const void* b) {
     const AliasEntry* x = a;
     const AliasEntry* y = b;
-    return x->hash < y->hash ? -1 : x->hash > y->hash ? 1 : (x->offset < y->offset ? -1 : x->offset > y->offset);
+    return x->hash < y->hash ? -1 : x->hash > y->hash ? 1 : (x->addr < y->addr ? -1 : x->addr > y->addr);
+}
+
+/* Secciones de código del DOL. Si boot las da, el índice se hace por
+ * sección: antes se indexaba el intervalo de la primera a la última, y con
+ * código en MEM1 y en MEM2 eso eran 256 MiB (y ~1 GiB de índice). */
+static PnTextSection text_secs[8];
+static unsigned text_nsecs;
+void pn_run_set_text_sections(const PnTextSection* sec, unsigned n) {
+    text_nsecs = 0;
+    for (unsigned i = 0; i < n && text_nsecs < 8; i++)
+        if (sec[i].data && sec[i].size >= ALIAS_WORDS * 4u) text_secs[text_nsecs++] = sec[i];
+    free(alias_index);
+    alias_index = NULL;
+    alias_count = 0;
 }
 
 /* Se construye la primera vez que hace falta: un hash por cada ventana de
- * 32 bytes alineada a instrucción. ~1M entradas para 4 MiB de código. */
+ * 32 bytes alineada a instrucción, sin cruzar el final de una sección.
+ * ~1M entradas para 4 MiB de código. */
 static void alias_build(const PnGame* game) {
-    if (alias_index || !game->text || game->text_size < ALIAS_WORDS * 4u) return;
-    u32 n = (game->text_size - ALIAS_WORDS * 4u) / 4u + 1u;
+    if (alias_index) return;
+    PnTextSection legacy = {game->text_base, game->text_size, game->text};
+    const PnTextSection* secs = text_nsecs ? text_secs : &legacy;
+    unsigned ns = text_nsecs ? text_nsecs : (game->text ? 1u : 0u);
+    u64 n = 0;
+    for (unsigned k = 0; k < ns; k++)
+        if (secs[k].size >= ALIAS_WORDS * 4u) n += secs[k].size / 4u - ALIAS_WORDS + 1u;
+    if (!n || n > (64u << 20) / sizeof(AliasEntry)) return; /* más de 64 MiB de índice: no */
     alias_index = malloc((size_t)n * sizeof(*alias_index));
     if (!alias_index) return;
-    for (u32 i = 0; i < n; i++) {
-        alias_index[i].hash = window_hash(game->text + i * 4u);
-        alias_index[i].offset = i * 4u;
+    u32 j = 0;
+    for (unsigned k = 0; k < ns; k++) {
+        if (secs[k].size < ALIAS_WORDS * 4u) continue;
+        u32 m = secs[k].size / 4u - ALIAS_WORDS + 1u;
+        for (u32 i = 0; i < m; i++) {
+            alias_index[j].hash = window_hash(secs[k].data + i * 4u);
+            alias_index[j].addr = secs[k].addr + i * 4u;
+            j++;
+        }
     }
-    qsort(alias_index, n, sizeof(*alias_index), alias_cmp);
-    alias_count = n;
+    qsort(alias_index, j, sizeof(*alias_index), alias_cmp);
+    alias_count = j;
 }
 
 static int alias_find(const PnGame* game, u32 pc, u32* original) {
     alias_build(game);
     if (!alias_index || PN_IS_MMIO(pc)) return 0;
-    const u8* here = pn_host(pc);
-    u64 h = window_hash(here);
+    u64 h = window_hash(pn_host(pc));
     u32 lo = 0, hi = alias_count;
     while (lo < hi) {
-        u32 mid = (lo + hi) / 2u;
+        u32 mid = lo + (hi - lo) / 2u;
         if (alias_index[mid].hash < h) lo = mid + 1u; else hi = mid;
     }
     for (; lo < alias_count && alias_index[lo].hash == h; lo++) {
-        u32 off = alias_index[lo].offset;
-        if (memcmp(game->text + off, here, ALIAS_WORDS * 4u) != 0) continue;
-        u32 addr = game->text_base + off;
+        u32 addr = alias_index[lo].addr;
         if (addr == pc) continue;
         if (game->find(addr)) {
             *original = addr;
@@ -116,16 +152,23 @@ static inline u32 cached_pc(u32 pc) {
 static PnFunction resolve(const PnGame* game, u32 pc, u32* run_pc) {
     Slot* s = &cache[(pc >> 2) & (CACHE_SIZE - 1u)];
     if (__builtin_expect(s->pc == pc && s->fn, 1)) {
-        pn_run_stats.cache_hits++;
-        *run_pc = s->run;
-        return s->fn;
+        /* un alias se fía del CONTENIDO de pc: si ese código se reescribió
+         * (A -> B), ya no vale. Las entradas directas no pagan esto. */
+        if (__builtin_expect(!s->ahash, 1) || (window_hash(pn_host(pc)) | 1u) == s->ahash) {
+            pn_run_stats.cache_hits++;
+            *run_pc = s->run;
+            return s->fn;
+        }
+        memset(s, 0, sizeof *s);
     }
     u32 target = cached_pc(pc);
     PnFunction fn = game->find(target);
+    u64 ahash = 0;
     if (!fn) {
         u32 original;
         if (alias_find(game, target, &original)) {
             fn = game->find(original);
+            ahash = window_hash(pn_host(target)) | 1u; /* nunca 0 */
             target = original;
             pn_run_stats.alias_hits++;
         }
@@ -134,6 +177,7 @@ static PnFunction resolve(const PnGame* game, u32 pc, u32* run_pc) {
         s->pc = pc;
         s->run = target;
         s->fn = fn;
+        s->ahash = ahash;
     }
     *run_pc = target;
     return fn;
@@ -141,7 +185,7 @@ static PnFunction resolve(const PnGame* game, u32 pc, u32* run_pc) {
 
 PnRunResult pn_run(CPUState* ctx, const PnGame* game, volatile int* quit) {
     ctx->downcount = pn_events_slice();
-    while (!*quit) {
+    while (!__atomic_load_n(quit, __ATOMIC_ACQUIRE)) { /* la pone otro hilo */
         if (ctx->downcount <= 0) {
             pn_events_advance(ctx); /* puede poner una interrupción */
             ctx->downcount = pn_events_slice();
@@ -159,6 +203,12 @@ PnRunResult pn_run(CPUState* ctx, const PnGame* game, volatile int* quit) {
                 for (int i = 0; i < 4; i++) w[i] = read_be(pn_host(ctx->pc + 4u * (u32)i));
             fprintf(stderr, "pn_run: sin código en %08X (lr %08X) [%08X %08X %08X %08X]\n",
                     ctx->pc, ctx->lr, w[0], w[1], w[2], w[3]);
+            if (ctx->pc < 0x2000u && !(ctx->pc & 0xFFu)) {
+                /* un vector de excepción: lo útil es DÓNDE saltó y con qué instrucción */
+                u32 insn = PN_IS_MMIO(ctx->srr0) ? 0 : read_be(pn_host(ctx->srr0));
+                fprintf(stderr, "pn_run: excepción %04X: SRR0 %08X SRR1 %08X instrucción %08X\n",
+                        ctx->pc, ctx->srr0, ctx->srr1, insn);
+            }
             if (miss_log) {
                 fprintf(miss_log, "%08X\n", ctx->pc);
                 fflush(miss_log);

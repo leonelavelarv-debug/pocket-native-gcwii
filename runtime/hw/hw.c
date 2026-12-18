@@ -134,6 +134,8 @@ static void vi_comparators(void) {
     }
 }
 
+static void pe_apply(void); /* más abajo, con el resto de PE */
+
 /* Timebase = ciclos / 12 + desfase. Si el juego escribió TBL/TBU (mttbl,
  * mttbu: OSSetTime), ctx->timebase ya no es lo que dejamos: se toma como el
  * nuevo origen en vez de pisarlo con el reloj (antes la escritura se perdía). */
@@ -145,6 +147,7 @@ void pn_events_advance(CPUState* ctx) {
     cycles += (uint64_t)(used > 0 ? used : 0);
     if (ctx->timebase != tb_last) tb_offset = ctx->timebase - before / TB_DIV;
     ctx->timebase = tb_last = cycles / TB_DIV + tb_offset;
+    pe_apply();
 
     if (pn_gp_pending()) {
         if (!gp_pending_since) gp_pending_since = cycles ? cycles : 1;
@@ -175,17 +178,32 @@ void pn_events_advance(CPUState* ctx) {
 }
 
 /* ---- PE: la GPU avisa ----------------------------------------------------------- */
-void hw_pe_finish(void) {
-    uint16_t sr = rd16(B_PE, 0x0A);
-    wr16(B_PE, 0x0A, sr | 0x8);
-    if (sr & 0x2) hw_raise(PI_INT_PE_FINISH);
+/* Estas tres las llama el hilo de la GPU. No tocan los registros (que son
+ * del hilo de la CPU): dejan un evento atómico y la CPU lo aplica, en orden
+ * (valor del token, luego token, luego finish), al leer CP/PE/PI o en el
+ * siguiente evento del reloj (cada pocos microsegundos emulados). */
+#define PE_EV_FINISH 1u
+#define PE_EV_TOKEN_IRQ 2u
+#define PE_EV_TOKEN_VAL 4u
+static _Atomic uint32_t pe_ev;
+static _Atomic uint32_t pe_ev_token;
+void hw_pe_finish(void) { atomic_fetch_or_explicit(&pe_ev, PE_EV_FINISH, memory_order_release); }
+void hw_pe_set_token(uint16_t t) {
+    atomic_store_explicit(&pe_ev_token, t, memory_order_relaxed);
+    atomic_fetch_or_explicit(&pe_ev, PE_EV_TOKEN_VAL, memory_order_release);
 }
-void hw_pe_set_token(uint16_t t) { wr16(B_PE, 0x0E, t); }
 void hw_pe_token(uint16_t t) {
-    wr16(B_PE, 0x0E, t);
+    atomic_store_explicit(&pe_ev_token, t, memory_order_relaxed);
+    atomic_fetch_or_explicit(&pe_ev, PE_EV_TOKEN_VAL | PE_EV_TOKEN_IRQ, memory_order_release);
+}
+static void pe_apply(void) {
+    uint32_t ev = atomic_exchange_explicit(&pe_ev, 0, memory_order_acquire);
+    if (!ev) return;
+    if (ev & PE_EV_TOKEN_VAL) wr16(B_PE, 0x0E, (uint16_t)atomic_load_explicit(&pe_ev_token, memory_order_relaxed));
     uint16_t sr = rd16(B_PE, 0x0A);
-    wr16(B_PE, 0x0A, sr | 0x4);
-    if (sr & 0x1) hw_raise(PI_INT_PE_TOKEN);
+    if (ev & PE_EV_TOKEN_IRQ) { sr |= 0x4; if (sr & 0x1) hw_raise(PI_INT_PE_TOKEN); }
+    if (ev & PE_EV_FINISH) { sr |= 0x8; if (sr & 0x2) hw_raise(PI_INT_PE_FINISH); }
+    wr16(B_PE, 0x0A, sr);
 }
 
 /* ---- SI: mandos de GameCube -------------------------------------------------------- */
@@ -334,6 +352,7 @@ uint32_t pn_mmio_read(uint32_t ea, unsigned size) {
         pn_gp_flush();
     }
     if (b == B_HW) return cfg.wii ? ios_hw_read(off, size) : 0;
+    if (b == B_PE || b == B_PI || b == B_CP) pe_apply();
     /* registros que se calculan al leer */
     switch (b) {
     case B_PI:
@@ -481,6 +500,7 @@ void hw_init(const PnHwConfig* c, CPUState* ctx) {
     memset(regs, 0, sizeof regs);
     cycles = 0;
     tb_offset = tb_last = 0;
+    atomic_store(&pe_ev, 0);
     vi_period = (uint64_t)(cfg.cpu_hz / (cfg.pal ? 50.0 : 59.94));
     next_vi = vi_period;
     vi_frame_start = 0;

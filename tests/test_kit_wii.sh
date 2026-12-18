@@ -76,4 +76,54 @@ echo "3: base dañada detiene el kit"
 # 4
 "$kit" "$t/disc" -j 2 --solo-runtime > "$t/4.log" 2>&1 || fail "--solo-runtime"
 grep -q "solo runtime" "$t/4.log" || fail "no reutilizó"
+grep -q "manifiesto: disco, ganchos y rels.bin coinciden" "$t/4.log" || fail "no comprobó el manifiesto"
+echo "4: --solo-runtime con manifiesto"
+
+# ---- casos de la tercera auditoría ----
+pkg="$t/repo/out/ports/pocketnative-gcw/data/PNTW01"
+unset PN_ALLOW_MISSING_HOOKS
+# 5. ganchos: una pasada buena (mapa con OSLink y KPADRead), otra sin KPADRead
+#    que falla, y luego --solo-runtime: el paquete conserva los DOS ganchos
+printf '80003100 00000004 80003100 0 OSLink\n80003104 00000004 80003104 0 KPADRead\n' > "$t/good.map"
+printf '80003100 00000004 80003100 0 OSLink\n' > "$t/bad.map"
+"$kit" "$t/disc" -j 2 --dolphin-map "$t/good.map" > "$t/5a.log" 2>&1 || { tail -5 "$t/5a.log"; fail "pasada con mapa bueno"; }
+if "$kit" "$t/disc" -j 2 --dolphin-map "$t/bad.map" > "$t/5b.log" 2>&1; then fail "siguió sin KPADRead"; fi
+grep -q "faltan ganchos imprescindibles: KPADRead" "$t/5b.log" || fail "mensaje de ganchos"
+"$kit" "$t/disc" -j 2 --solo-runtime > "$t/5c.log" 2>&1 || { tail -5 "$t/5c.log"; fail "--solo-runtime tras fallo de ganchos"; }
+[ "$(grep -c . "$pkg/hooks.conf")" = 2 ] || { cat "$pkg/hooks.conf"; fail "el paquete perdió un gancho"; }
+echo "5: un fallo de ganchos no deja el paquete sin mando"
+
+# 6. rels.bin truncado en la caché: la pasada normal lo rehace
+full=$(stat -c %s "$t/repo/work/PNTW01/recomp/rels.bin")
+head -c 8 "$t/repo/work/PNTW01/recomp/rels.bin" > "$t/r8" && mv "$t/r8" "$t/repo/work/PNTW01/recomp/rels.bin"
+if "$kit" "$t/disc" -j 2 --solo-runtime > "$t/6a.log" 2>&1; then fail "--solo-runtime aceptó un rels.bin truncado"; fi
+grep -q "cambió: rels.bin" "$t/6a.log" || { cat "$t/6a.log" | tail -5; fail "no dijo qué cambió"; }
+"$kit" "$t/disc" -j 2 --dolphin-map "$t/good.map" > "$t/6b.log" 2>&1 || fail "pasada normal tras truncar"
+grep -q "rels.bin no coincide con el manifiesto" "$t/6b.log" || fail "no detectó el truncado"
+[ "$(stat -c %s "$pkg/rels.bin")" = "$full" ] || fail "empaquetó un rels.bin de otro tamaño"
+echo "6: rels.bin truncado se detecta y se rehace"
+
+# 7. cambia un REL (no el DOL): --solo-runtime se niega
+python3 -I - "$t/disc/files/rels/m0300.rel" <<'P'
+import sys
+p = sys.argv[1]; d = bytearray(open(p, "rb").read()); d[-1] ^= 0xFF; open(p, "wb").write(d)
+P
+if "$kit" "$t/disc" -j 2 --solo-runtime > "$t/7.log" 2>&1; then fail "--solo-runtime con un REL cambiado"; fi
+grep -q "cambió: rels_src" "$t/7.log" || fail "no detectó el REL cambiado"
+"$kit" "$t/disc" -j 2 --dolphin-map "$t/good.map" > "$t/7b.log" 2>&1 || fail "pasada normal tras cambiar un REL"
+echo "7: un REL cambiado obliga a la pasada normal"
+
+# 8. módulos repartidos en dos carpetas: error claro, no un paquete a medias
+mkdir -p "$t/disc/files/rels/sub"
+mv "$t/disc/files/rels/m0500.rel" "$t/disc/files/rels/sub/"
+if "$kit" "$t/disc" -j 2 --dolphin-map "$t/good.map" > "$t/8.log" 2>&1; then fail "aceptó RELs en dos carpetas"; fi
+grep -q "repartidos en varias carpetas" "$t/8.log" || { tail -5 "$t/8.log"; fail "mensaje de carpetas"; }
+mv "$t/disc/files/rels/sub/m0500.rel" "$t/disc/files/rels/" && rmdir "$t/disc/files/rels/sub"
+echo "8: RELs en dos carpetas se rechazan"
+
+# 9. el disco ya no trae RELs: el paquete no arrastra el rels.bin viejo
+mv "$t/disc/files/rels" "$t/rels.aparte"
+"$kit" "$t/disc" -j 2 --dolphin-map "$t/good.map" > "$t/9.log" 2>&1 || { tail -5 "$t/9.log"; fail "pasada sin RELs"; }
+[ ! -e "$pkg/rels.bin" ] || fail "quedó el rels.bin de antes en el paquete"
+echo "9: sin RELs no queda un rels.bin viejo"
 echo "kit_wii: OK"

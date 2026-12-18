@@ -188,6 +188,31 @@ def relpack(log, out):
     print(f"relpack: {len(modules)} RELs, {lo:08X}-{hi:08X} ({(hi - lo) >> 20} MiB de direcciones), {out}")
 
 
+def relids(src):
+    """IDs de módulo, ordenados: de una carpeta de .rel (recursiva) o de un
+    rels.bin. El kit compara los dos conjuntos: los recuentos pueden coincidir
+    y aun así faltar o sobrar módulos."""
+    p = Path(src)
+    ids = []
+    if p.is_dir():
+        for f in sorted(p.rglob("*.rel")):
+            with open(f, "rb") as h:
+                ids.append(struct.unpack(">I", h.read(4))[0])
+    else:
+        d = p.read_bytes()
+        if d[:4] != b"PNRL":
+            sys.exit(f"relids: {src} no es un rels.bin")
+        n = struct.unpack(">I", d[4:8])[0]
+        if len(d) < 8 + 28 * n:
+            sys.exit(f"relids: {src} está truncado")
+        ids = [struct.unpack(">I", d[8 + 28 * i:12 + 28 * i])[0] for i in range(n)]
+        need = 8 + 28 * n + sum(struct.unpack(">I", d[8 + 28 * i + 20:8 + 28 * i + 24])[0] for i in range(n))
+        if len(d) < need:
+            sys.exit(f"relids: {src} está truncado ({len(d)} de {need} bytes)")
+    for i in sorted(ids):
+        print(i)
+
+
 def relbase(dol, rel_dir, align_to):
     """Dirección para el primer REL: todos deben quedar a menos de 32 MiB del
     código del DOL (alcance de un bl, REL24) y fuera de la RAM del juego.
@@ -407,6 +432,7 @@ def main():
     a = sub.add_parser("u8"); a.add_argument("arc"); a.add_argument("out")
     a = sub.add_parser("relpack"); a.add_argument("dolrecomp_log"); a.add_argument("out")
     a = sub.add_parser("relglue"); a.add_argument("generated_rels"); a.add_argument("out_dir")
+    a = sub.add_parser("relids"); a.add_argument("src")
     a = sub.add_parser("relbase"); a.add_argument("dol"); a.add_argument("rel_dir"); a.add_argument("--align", default="0x100")
     a = sub.add_parser("sigscan")
     a.add_argument("dol"); a.add_argument("db"); a.add_argument("--us-symbols"); a.add_argument("--dolphin-map")
@@ -419,6 +445,8 @@ def main():
         relpack(args.dolrecomp_log, args.out)
     elif args.cmd == "relglue":
         relglue(args.generated_rels, args.out_dir)
+    elif args.cmd == "relids":
+        relids(args.src)
     elif args.cmd == "relbase":
         relbase(args.dol, args.rel_dir, int(args.align, 0))
     else:

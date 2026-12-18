@@ -43,6 +43,7 @@ add_library(pn_core STATIC
   runtime/cpu/pn_sync.c
   runtime/cpu/pn_run.c
   runtime/gx/gx_fifo.c
+  runtime/gx/gx_guest.c
   runtime/gx/gx_vtx.c
   runtime/gx/gx_tex.c
   runtime/gx/gx_shader.c
@@ -52,7 +53,11 @@ add_library(pn_core STATIC
   runtime/hle/rel_find.c
   ${PN_DOLRECOMP_DIR}/src/cpu/cpu.c)
 target_include_directories(pn_core PUBLIC runtime runtime/cpu runtime/gx runtime/hw runtime/hle runtime/wii ${PN_DOLRECOMP_DIR}/src)
+find_package(Threads REQUIRED)
 target_link_libraries(pn_core PUBLIC m)
+# PRIVATE a propósito: nada de opciones de compilación nuevas para el código
+# generado del juego (si cambian, ninja recompila todos los chunks)
+target_link_libraries(pn_core PRIVATE Threads::Threads)
 # sync del código generado -> publica el gather pipe (runtime/cpu/pn_sync.c).
 # Es una opción de ENLACE: no cambia cómo se compila el C generado.
 target_link_options(pn_core INTERFACE "-Wl,--wrap=ppc_memory_fence")
@@ -163,6 +168,8 @@ if(PN_BUILD_TESTS)
       add_test(NAME rels_pipeline COMMAND sh ${T}/test_rel_pipeline.sh "${PN_DOLRECOMP_DIR}/build/dolrecomp"
                ${CMAKE_CURRENT_SOURCE_DIR} "${PN_DOLRECOMP_DIR}/src")
       add_test(NAME kit_wii COMMAND bash ${T}/test_kit_wii.sh ${CMAKE_CURRENT_SOURCE_DIR} "${PN_DOLRECOMP_DIR}")
+      add_test(NAME cpu_ops COMMAND sh ${T}/test_cpu_ops.sh "${PN_DOLRECOMP_DIR}/build/dolrecomp"
+               ${CMAKE_CURRENT_SOURCE_DIR} "${PN_DOLRECOMP_DIR}/src")
     endif()
   endif()
 
@@ -197,6 +204,7 @@ if(PN_BUILD_TESTS)
       add_executable(test_gles_batch tests/test_gles_batch.c runtime/gx/gx_gles.c)
       target_include_directories(test_gles_batch PRIVATE runtime ${PN_TEST_GLES_INC} ${PN_TEST_EGL_INC})
       target_link_libraries(test_gles_batch PRIVATE pn_core ${PN_TEST_EGL} ${PN_TEST_GLES} m)
+      target_compile_definitions(test_gles_batch PRIVATE PN_PROG_CAP=16)
       add_test(NAME gles_batch COMMAND test_gles_batch)
       set_tests_properties(gles_batch PROPERTIES ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1" SKIP_RETURN_CODE 77)
     endif()

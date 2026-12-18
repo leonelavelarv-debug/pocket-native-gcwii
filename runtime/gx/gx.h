@@ -68,6 +68,7 @@ typedef struct GxState {
     uint8_t tmem[0x80000];
     /* EFB */
     uint32_t pe_token;
+    uint32_t tlut_gen; /* sube con cada carga de paleta (BP 0x65) */
     int draw_done, token_hit, token_irq; /* token_irq: BP 0x48 (0x47 solo actualiza el valor) */
     uint64_t frame;
     uint64_t prims, verts;

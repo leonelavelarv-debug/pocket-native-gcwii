@@ -21,6 +21,9 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.6: tercera auditoría (docs/AUDITORIA-0.2.6.md): dcbst/dcbf/dcbi/icbi ya no caen en
+  0x700, despachador con código reescrito, manifiesto del kit, reenlace idempotente, GX en
+  RELs, NAND con reintento parcial, paleta C14X2, tabla de programas, audio y concurrencia
 - [x] 0.2.5: segunda auditoría (docs/AUDITORIA-0.2.5.md): temporales truncados no publican,
   kit probado con 636 RELs, escáner fallido detiene, AI/IPC separados en Wii, DMA desde
   MEM2, VI DI0-DI3, timebase, borrado acotado, huella y tabla de texturas, errores de disco

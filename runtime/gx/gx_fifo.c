@@ -83,6 +83,7 @@ static void tlut_load(void) {
     if (tmem + bytes > sizeof(gx.tmem)) bytes = (uint32_t)sizeof(gx.tmem) - tmem;
     const uint8_t* p = gx_guest_ptr(src);
     if (p) memcpy(gx.tmem + tmem, p, bytes);
+    gx.tlut_gen++;
     gx.dirty |= GX_DIRTY_TEXTURES;
 }
 

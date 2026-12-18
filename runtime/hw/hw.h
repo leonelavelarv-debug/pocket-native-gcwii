@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #include "cpu/cpu.h"
+#include "cpu/pn_run_ext.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -53,12 +54,15 @@ int disc_open(const char* path); /* ISO de GC, o carpeta extraída (sys/ + files
 int disc_read(uint64_t offset, void* dst, uint32_t size);
 const char* disc_game_id(void);
 void disc_close(void);
+int64_t disc_extent(uint64_t off); /* tamaño del archivo que empieza en off; -1 si no se sabe */
 
 /* ---- arranque: DOL + FST + memoria baja, sin apploader ---- */
 typedef struct PnBootInfo {
     uint32_t entry;
-    uint8_t* text;      /* secciones de código, contiguas, para alias */
+    uint8_t* text;      /* primera sección de código (compatibilidad) */
     uint32_t text_size, text_base;
+    PnTextSection secs[7]; /* cada sección de código, copiada por separado */
+    unsigned nsecs;
 } PnBootInfo;
 int boot_game(CPUState* cpu, int wii, PnBootInfo* info);
 

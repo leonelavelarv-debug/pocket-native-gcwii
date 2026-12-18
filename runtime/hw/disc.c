@@ -195,6 +195,20 @@ int disc_read(uint64_t off, void* dst, uint32_t size) {
 
 const char* disc_game_id(void) { return game_id; }
 
+/* Tamaño del archivo que empieza exactamente en off (carpeta extraída), o
+ * lo que queda de la imagen desde off (ISO). -1 si no se sabe. Sirve para
+ * comprobar que lo que declara una cabecera cabe en lo que hay de verdad. */
+int64_t disc_extent(uint64_t off) {
+    if (iso) {
+        struct stat st;
+        if (fstat(fileno(iso), &st) != 0 || (uint64_t)st.st_size < off) return -1;
+        return (int64_t)((uint64_t)st.st_size - off);
+    }
+    for (unsigned i = 0; i < nspans; i++)
+        if (spans[i].offset == off) return spans[i].size;
+    return -1;
+}
+
 void disc_close(void) {
     if (iso) fclose(iso);
     iso = NULL;

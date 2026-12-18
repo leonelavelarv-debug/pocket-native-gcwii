@@ -38,6 +38,8 @@ status=$?
 case $status in
     0) ;;
     3) echo "salida 3: el juego llegó a código sin recompilar (ver misses.txt)" >> "$data/log.txt" ;;
+    5) echo "salida 5: rels.bin dañado o sin sitio en memoria; vuelve a compilar con el kit" >> "$data/log.txt" ;;
+    6) echo "salida 6: excepción del procesador sin manejar (SRR0 e instrucción arriba)" >> "$data/log.txt" ;;
     *) { echo "salida $status"; dmesg 2>/dev/null | grep -iE "segv|fault|killed" | tail -5; } >> "$data/log.txt" ;;
 esac
 "$dir/power.sh" normal

@@ -51,7 +51,9 @@ static void bp(uint32_t v) { gx_load_bp(v); }
 int main(void) {
     if (egl_context()) { puts("gles_batch: sin EGL/GLES 3 por software, se omite"); return 77; }
     if (pn_mem_init(PN_CONSOLE_GAMECUBE)) return 2;
-    PnGlesConfig cfg = {.screen_w = 64, .screen_h = 64, .efb_scale = 0.5f, .texture_cache_mb = 8};
+    if (system("rm -rf /tmp/pn_test_shaders && mkdir -p /tmp/pn_test_shaders") != 0) return 2;
+    PnGlesConfig cfg = {.screen_w = 64, .screen_h = 64, .efb_scale = 0.5f, .texture_cache_mb = 8,
+                        .shader_cache_dir = "/tmp/pn_test_shaders"};
     if (gx_gles_init(&cfg)) return 2;
     const GxBackend* be = gx_gles_backend();
     gx_init(be);
@@ -197,6 +199,67 @@ int main(void) {
         CHECK(glGetError() == GL_NO_ERROR);
         printf("texturas: %.1f MiB en uso en el cuadro, %u sobrepasos registrados\n",
                (double)pn_gpu_stats.texture_bytes / 1048576.0, pn_gpu_stats.budget_overflows);
+    }
+
+    /* ---- 6) C14X2: cambiar la entrada 300 de la paleta en el MISMO cuadro ---- */
+    {
+        const uint32_t T = 0x00600000u, P = 0x00610000u;
+        uint8_t* tex = pn_host(T);
+        for (int i = 0; i < 16; i++) { tex[2 * i] = 300 >> 8; tex[2 * i + 1] = 300 & 0xFF; } /* 4x4, índice 300 */
+        uint8_t* pal = pn_host(P);
+        memset(pal, 0, 32768);
+        pal[600] = 0xF8; pal[601] = 0x00;                           /* entrada 300: rojo RGB565 */
+        gx.frame++;
+        bp(0x64000000u | (P >> 5));
+        bp(0x65000000u | (1024u << 10) | (0x40000u >> 9));         /* 32 KiB a TMEM 0x40000 */
+        bp(0x88000000u | (0xAu << 20) | (3u << 10) | 3u);          /* 4x4 C14X2 */
+        bp(0x94000000u | (T >> 5));
+        bp(0x98000000u | (1u << 10) | (0x40000u >> 9));            /* paleta RGB565 en 0x40000 */
+        GLuint rd = 0;
+        glGenFramebuffers(1, &rd);
+        uint8_t px[4] = {0};
+        for (int round = 0; round < 2; round++) {
+            gx.dirty |= GX_DIRTY_TEXTURES;
+            be->draw(&d);
+            be->sync_point();
+            GLint bound = 0;
+            glActiveTexture(GL_TEXTURE0);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+            GLint prev = 0;
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev);
+            glBindFramebuffer(GL_FRAMEBUFFER, rd);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, (GLuint)bound, 0);
+            glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev);
+            if (round == 0) {
+                CHECK(px[0] > 200 && px[1] < 50);                  /* rojo */
+                pal[600] = 0x07; pal[601] = 0xE0;                   /* verde */
+                bp(0x65000000u | (1024u << 10) | (0x40000u >> 9)); /* el juego recarga la paleta */
+            }
+        }
+        CHECK(px[1] > 200 && px[0] < 50);                          /* verde, en el mismo cuadro (antes: rojo) */
+        glDeleteFramebuffers(1, &rd);
+        CHECK(glGetError() == GL_NO_ERROR);
+    }
+
+    /* ---- 7) tabla de programas llena (PN_PROG_CAP=16 en la prueba): se vacía y sigue ---- */
+    {
+        unsigned flushes = pn_gpu_stats.program_table_flushes, nodraw = pn_gpu_stats.draws_without_program;
+        bp(0x28000000u); bp(0x29000000u); bp(0x2A000000u); bp(0x2B000000u); /* sin texturas */
+        for (unsigned st = 0; st < 16; st++) {
+            bp(0x00000000u | (st << 10) | 1u);   /* genmode: st+1 etapas TEV, 1 texgen */
+            be->draw(&d);
+            be->sync_point();
+        }
+        CHECK(pn_gpu_stats.program_table_flushes == flushes + 1); /* antes: NULL para siempre */
+        CHECK(pn_gpu_stats.draws_without_program == nodraw);
+        bp(0x00000001u);
+    }
+    /* ---- 8) precarga sin función de progreso: cuenta lo que lee ---- */
+    {
+        unsigned before = pn_gpu_stats.precache_keys;
+        int n = gx_gles_precache(NULL);
+        CHECK(n >= 1 && pn_gpu_stats.precache_keys == before + (unsigned)n); /* antes: 0 */
     }
 
     gx_gles_shutdown();

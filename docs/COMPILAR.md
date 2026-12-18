@@ -74,7 +74,8 @@ cargan los módulos o no hay mando). `PN_ALLOW_MISSING_HOOKS=1` lo deja seguir.
 4. Si algo falla, el registro está en `ports/pocketnative-gcw/data/<ID>/log.txt`
    y las direcciones sin código en `misses.txt`. La cabecera del registro dice
    la escala efectiva, la energía, la afinidad de núcleos y las variables `PN_*`;
-   al final aparece el código de salida (3 = código sin recompilar).
+   al final aparece el código de salida: 3 = código sin recompilar,
+   5 = `rels.bin` inservible, 6 = excepción del procesador (con SRR0 y la instrucción).
 
 ## 5. Subirlo a GitHub desde Termux
 

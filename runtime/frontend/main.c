@@ -25,6 +25,7 @@
 
 #include "cpu/pn_cpu.h"
 #include "cpu/pn_gp.h"
+#include "cpu/pn_run_ext.h"
 #include "cpu/pn_run.h"
 #include "gx/gx.h"
 #include "gx/gx_gles.h"
@@ -38,8 +39,12 @@ void pn_gp_set_sink(void (*sink)(const uint8_t*, size_t));
 void hw_fifo_advance(size_t bytes);
 void hw_set_audio_sink(void (*sink)(const int16_t*, unsigned, unsigned));
 
+/* Salida compartida entre hilos: se lee y escribe con atómicas de GCC (pn_run
+ * la recibe como volatile int*, que no se puede cambiar sin recompilar los RELs). */
 static volatile int quit;
-static int exit_status; /* 0 normal, 3 código sin recompilar, 4 juego terminó solo */
+#define QUIT_SET() __atomic_store_n(&quit, 1, __ATOMIC_RELEASE)
+#define QUIT_GET() __atomic_load_n(&quit, __ATOMIC_ACQUIRE)
+static int exit_status; /* 0 normal, 3 código sin recompilar, 5 rels.bin inservible, 6 excepción sin manejar */
 static int wii_mode;
 static uint64_t quit_hold_ns;
 static SDL_Window* window;
@@ -63,7 +68,7 @@ static void gp_sink(const uint8_t* p, size_t n) {
             SDL_LockMutex(ring_lock);
             SDL_CondWaitTimeout(ring_cond, ring_lock, 2);
             SDL_UnlockMutex(ring_lock);
-            if (quit) return;
+            if (QUIT_GET()) return;
             continue;
         }
         size_t chunk = n < free_bytes ? n : free_bytes;
@@ -90,11 +95,7 @@ static void sync_point(void) {
 }
 static GxBackend bridge;
 
-const uint8_t* gx_guest_ptr(uint32_t a) {
-    a &= 0x3FFFFFFFu;
-    if (a < PN_MEM1_SIZE || (a >= 0x10000000u && a < 0x10000000u + PN_MEM2_SIZE)) return pn_host(a);
-    return NULL;
-}
+/* gx_guest_ptr (qué memoria lee la GPU) está en runtime/gx/gx_guest.c */
 
 /* ---- ritmo y audio --------------------------------------------------------------- */
 static uint64_t now_ns(void) {
@@ -120,31 +121,41 @@ static void vi_frame(void) {
 /* el juego elige 32 o 48 kHz; el dispositivo se abre una vez y, si no
  * coincide, SDL convierte (antes se ignoraba la tasa y 48 kHz sonaba lento) */
 static int audio_freq = 32000;
+/* Descartes por cola llena (no hay a quién dárselo a tiempo). Antes además
+ * se recortaba cada DMA a 8192 cuadros: un bloque de 12288 perdía 4096
+ * (128 ms a 32 kHz). Ahora se procesa en tramos y se cuenta lo descartado. */
+static uint64_t audio_frames_in, audio_frames_dropped;
 static void audio_sink(const int16_t* be, unsigned frames, unsigned rate) {
     if (!audio) return;
-    static int16_t buf[2 * 8192];
-    static int16_t out[2 * 16384];
+    static int16_t buf[2 * 4096];
+    static int16_t out[2 * 8192];
     static SDL_AudioStream* conv;
     static unsigned conv_rate;
-    if (frames > 8192) frames = 8192;
-    for (unsigned i = 0; i < 2 * frames; i++) {
-        uint16_t v = (uint16_t)be[i];
-        buf[i] = (int16_t)((v >> 8) | (v << 8));
-    }
-    if (SDL_GetQueuedAudioSize(audio) >= (Uint32)audio_freq * 4u / 5u) return; /* ya hay 200 ms en cola */
-    if ((int)rate == audio_freq || !rate) {
-        SDL_QueueAudio(audio, buf, frames * 4);
+    audio_frames_in += frames;
+    if (SDL_GetQueuedAudioSize(audio) >= (Uint32)audio_freq * 4u / 5u) { /* ya hay 200 ms en cola */
+        audio_frames_dropped += frames;
         return;
     }
-    if (!conv || conv_rate != rate) {
+    int direct = (int)rate == audio_freq || !rate;
+    if (!direct && (!conv || conv_rate != rate)) {
         if (conv) SDL_FreeAudioStream(conv);
         conv = SDL_NewAudioStream(AUDIO_S16LSB, 2, (int)rate, AUDIO_S16LSB, 2, audio_freq);
         conv_rate = rate;
-        if (!conv) return;
+        if (!conv) { audio_frames_dropped += frames; return; }
     }
-    if (SDL_AudioStreamPut(conv, buf, (int)(frames * 4)) != 0) return;
-    int got;
-    while ((got = SDL_AudioStreamGet(conv, out, sizeof out)) > 0) SDL_QueueAudio(audio, out, (Uint32)got);
+    for (unsigned done = 0; done < frames;) {
+        unsigned n = frames - done < 4096u ? frames - done : 4096u;
+        for (unsigned i = 0; i < 2 * n; i++) {
+            uint16_t v = (uint16_t)be[2 * done + i];
+            buf[i] = (int16_t)((v >> 8) | (v << 8));
+        }
+        if (direct) SDL_QueueAudio(audio, buf, n * 4);
+        else if (SDL_AudioStreamPut(conv, buf, (int)(n * 4)) == 0) {
+            int got;
+            while ((got = SDL_AudioStreamGet(conv, out, sizeof out)) > 0) SDL_QueueAudio(audio, out, (Uint32)got);
+        }
+        done += n;
+    }
 }
 
 /* ---- controles de la RG35XX H --------------------------------------------------- */
@@ -167,7 +178,7 @@ static void poll_pad(void) {
     if (B(DPAD_DOWN)) p.buttons |= PAD_DOWN;
     if (B(DPAD_LEFT)) p.buttons |= PAD_LEFT;
     if (B(DPAD_RIGHT)) p.buttons |= PAD_RIGHT;
-    if (B(BACK) && B(START)) quit = 1;
+    if (B(BACK) && B(START)) QUIT_SET();
 #undef B
     p.sx = axis8(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX));
     p.sy = (uint8_t)(255 - axis8(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY)));
@@ -209,7 +220,7 @@ static void poll_wii(void) {
 #undef B
     if (back && start) {
         if (!quit_hold_ns) quit_hold_ns = now_ns();
-        else if (now_ns() - quit_hold_ns > 1000000000ull) quit = 1;
+        else if (now_ns() - quit_hold_ns > 1000000000ull) QUIT_SET();
     } else {
         quit_hold_ns = 0;
         if (back) w.buttons |= WB_MINUS;
@@ -233,10 +244,16 @@ static int cpu_thread(void* arg) {
     (void)arg;
     PnRunResult r = pn_run(&cpu, &game, &quit);
     if (r == PN_RUN_MISS) {
-        fprintf(stderr, "el juego llegó a código sin recompilar en %08X; ver misses.txt\n", (unsigned)cpu.pc);
-        exit_status = 3;
+        if (cpu.pc < 0x2000u && !(cpu.pc & 0xFFu)) {
+            fprintf(stderr, "el juego saltó al vector de excepción %04X desde %08X (ver la línea pn_run de arriba)\n",
+                    (unsigned)cpu.pc, (unsigned)cpu.srr0);
+            exit_status = 6;
+        } else {
+            fprintf(stderr, "el juego llegó a código sin recompilar en %08X; ver misses.txt\n", (unsigned)cpu.pc);
+            exit_status = 3;
+        }
     }
-    quit = 1;
+    QUIT_SET();
     SDL_CondSignal(ring_cond);
     return 0;
 }
@@ -286,6 +303,7 @@ int main(int argc, char** argv) {
     game.text = info.text;
     game.text_size = info.text_size;
     game.text_base = info.text_base;
+    pn_run_set_text_sections(info.secs, info.nsecs); /* alias por sección */
     char path[1024];
     if (data) { snprintf(path, sizeof path, "%s/misses.txt", data); pn_run_set_miss_log(path); }
     if (wii) {
@@ -297,8 +315,13 @@ int main(int argc, char** argv) {
         snprintf(path, sizeof path, "%s/rels.bin", data ? data : ".");
         int nr = hle_load_rels(path);
         if (nr == HLE_RELS_MISSING) fprintf(stderr, "aviso: sin rels.bin (el juego no carga módulos)\n");
-        else if (nr == HLE_RELS_BAD) fprintf(stderr, "error: rels.bin dañado o de otra versión del kit: recompila\n");
-        else if (nr == HLE_RELS_NOMAP) fprintf(stderr, "error: no hay sitio para los RELs en la memoria del juego\n");
+        else if (nr == HLE_RELS_BAD || nr == HLE_RELS_NOMAP) {
+            /* antes avisaba y seguía: el juego caía después en un REL a medias */
+            fprintf(stderr, nr == HLE_RELS_BAD ? "error: %s dañado o de otra versión del kit: recompila con el kit\n"
+                                               : "error: no hay sitio en memoria para los RELs de %s\n", path);
+            disc_close();
+            return 5;
+        }
         PnMplsTuning t = {envf("PN_MPLS_YAW", 0.9f), envf("PN_MPLS_PITCH", 0.7f), envf("PN_MPLS_FOLLOW", 0.45f),
                           envf("PN_MPLS_SCALE", 9.55f), {0, 1, 2}, {envf("PN_MPLS_SX", 1), envf("PN_MPLS_SY", 1), envf("PN_MPLS_SZ", 1)}};
         hle_set_mpls_tuning(&t);
@@ -347,9 +370,9 @@ int main(int argc, char** argv) {
 
     SDL_Thread* t = SDL_CreateThread(cpu_thread, "pn-cpu", NULL);
     /* ---- bucle de la GPU ---- */
-    while (!quit) {
+    while (!QUIT_GET()) {
         SDL_Event e;
-        while (SDL_PollEvent(&e)) if (e.type == SDL_QUIT) quit = 1;
+        while (SDL_PollEvent(&e)) if (e.type == SDL_QUIT) QUIT_SET();
         if (wii_mode) poll_wii(); else poll_pad();
         size_t r = atomic_load_explicit(&ring_r, memory_order_relaxed);
         size_t wpos = atomic_load_explicit(&ring_w, memory_order_acquire);
@@ -371,6 +394,12 @@ int main(int argc, char** argv) {
     gx_gles_shutdown();
     disc_close();
     SDL_Quit();
+    if (audio_frames_dropped)
+        fprintf(stderr, "audio: %llu de %llu cuadros descartados por cola llena\n",
+                (unsigned long long)audio_frames_dropped, (unsigned long long)audio_frames_in);
+    fprintf(stderr, "caché: dcbst %llu, dcbf %llu, dcbi %llu, icbi %llu\n", (unsigned long long)pn_cacheop_stats.dcbst,
+            (unsigned long long)pn_cacheop_stats.dcbf, (unsigned long long)pn_cacheop_stats.dcbi,
+            (unsigned long long)pn_cacheop_stats.icbi);
     fprintf(stderr, "gather pipe: sync %llu, mmio %llu, latencia %llu, entregas %llu\n",
             (unsigned long long)pn_gp_stats.sync, (unsigned long long)pn_gp_stats.mmio,
             (unsigned long long)pn_gp_stats.latency, (unsigned long long)pn_gp_stats.flushes);

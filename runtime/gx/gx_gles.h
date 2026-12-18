@@ -31,6 +31,11 @@ typedef struct PnGpuStats {
     unsigned efb_copies_dropped;     /* copias expulsadas por presupuesto (solo vivían en GPU) */
     unsigned efb_copies_overwritten; /* copias descartadas porque la CPU escribió encima */
     unsigned budget_overflows;       /* veces que lo usado en un cuadro pasó de 1.5× el presupuesto */
+    unsigned programs_loaded;        /* programas sacados de la caché de binarios */
+    unsigned program_failures;       /* programas que no compilaron o no enlazaron */
+    unsigned program_table_flushes;  /* veces que la tabla de programas se llenó y se vació */
+    unsigned draws_without_program;  /* dibujos omitidos por no tener programa */
+    unsigned precache_keys;          /* claves leídas de precache.keys */
 } PnGpuStats;
 extern PnGpuStats pn_gpu_stats;
 

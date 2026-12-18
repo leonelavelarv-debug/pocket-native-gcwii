@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include "pn_cpu.h"
 #include "pn_gp.h"
+#include "pn_run_ext.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -115,6 +116,9 @@ int pn_mem_init(PnConsole console) {
     return 0;
 }
 
+static uint64_t extra_zones[8][2];
+static unsigned n_extra;
+
 static int overlaps(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) { return a0 < b1 && b0 < a1; }
 
 /* Mapea una zona extra (los RELs en dirección fija). La base que elige el kit
@@ -135,12 +139,23 @@ int pn_mem_map_extra(uint32_t phys, uint32_t size) {
     void* want = PN_BASE + start;
     void* got = mmap(want, (size_t)(end - start), PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-    return got == want ? 0 : PN_MAP_EMMAP;
+    if (got != want) return PN_MAP_EMMAP;
+    /* se recuerda la zona exacta (física) para quien valida direcciones (GX) */
+    if (n_extra < 8) { extra_zones[n_extra][0] = phys; extra_zones[n_extra][1] = (uint64_t)phys + size; n_extra++; }
+    return 0;
+}
+
+int pn_mem_extra_contains(uint32_t phys, uint32_t len) {
+    phys &= PN_CANON_MASK;
+    for (unsigned i = 0; i < n_extra; i++)
+        if (phys >= extra_zones[i][0] && (uint64_t)phys + len <= extra_zones[i][1]) return 1;
+    return 0;
 }
 
 void pn_mem_shutdown(void) {
     if (reservation) munmap(reservation, PN_SPAN);
     reservation = NULL;
+    n_extra = 0;
     pn_mem.mem1 = pn_mem.mem2 = NULL;
     sigaction(SIGSEGV, &previous_segv, NULL);
     sigaction(SIGBUS, &previous_bus, NULL);
@@ -206,6 +221,35 @@ static void ext_write(CPUState* cpu, u32 ea, u64 value, u8 size) {
     for (unsigned i = 0; i < size; i++) pn_host(ea)[i] = (u8)(value >> (8u * (size - 1u - i)));
 }
 
+/* ---- dcbst, dcbf, dcbi, icbi ------------------------------------------------
+ * DolRecomp no las traduce: emite ppc_fallback_instruction(ctx, raw, cia) y
+ * sale de la función. Sin manejador, cpu.c lanza una excepción de programa
+ * (vector 0x700): cualquier DCFlushRange/ICInvalidateRange del SDK cortaba el
+ * arranque antes del primer cuadro. Aquí la RAM es coherente (no hay caché que
+ * vaciar), pero:
+ *   - dcbst/dcbf: barrera, porque el hilo de la GPU lee la RAM del juego;
+ *   - dcbi: sin efecto en una memoria coherente;
+ *   - icbi: el despachador olvida ese bloque de 32 bytes (código reescrito).
+ * Cualquier otra instrucción sigue siendo ilegal, como antes. */
+PnCacheOpStats pn_cacheop_stats;
+__attribute__((weak)) void pn_lookup_invalidate(uint32_t ea, uint32_t len) { (void)ea; (void)len; }
+
+static void cache_op_fallback(CPUState* c, u32 raw, u32 cia) {
+    u32 op = raw >> 26, xo = (raw >> 1) & 0x3FFu, ra = (raw >> 16) & 31u, rb = (raw >> 11) & 31u;
+    u32 ea = (ra ? c->gpr[ra] : 0u) + c->gpr[rb];
+    if (op == 31) {
+        switch (xo) {
+        case 54:  pn_cacheop_stats.dcbst++; __atomic_thread_fence(__ATOMIC_SEQ_CST); c->pc = cia + 4u; return;
+        case 86:  pn_cacheop_stats.dcbf++;  __atomic_thread_fence(__ATOMIC_SEQ_CST); c->pc = cia + 4u; return;
+        case 470: pn_cacheop_stats.dcbi++;  c->pc = cia + 4u; return;
+        case 982: pn_cacheop_stats.icbi++;  pn_lookup_invalidate(ea & ~31u, 32u); c->pc = cia + 4u; return;
+        default: break;
+        }
+    }
+    pn_cacheop_stats.unknown++;
+    ppc_program_exception(c, PPC_PROGRAM_ILLEGAL, cia);
+}
+
 /* Prepara un CPUState de DolRecomp sobre nuestra memoria. No uses cpu_init
  * ni cpu_free de DolRecomp: harían malloc/free de la RAM. */
 void pn_cpu_attach(CPUState* cpu) {
@@ -221,4 +265,5 @@ void pn_cpu_attach(CPUState* cpu) {
     cpu->external_read = ext_read;
     cpu->external_write = ext_write;
     cpu->hid2 = PPC_HID2_PSE | PPC_HID2_LSQE; /* lo que deja el IPL/apploader */
+    cpu->instruction_fallback = cache_op_fallback;
 }
