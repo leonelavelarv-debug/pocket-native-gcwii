@@ -1,0 +1,766 @@
+/* gx_gles.c — backend OpenGL ES 3.0 de GX, pensado para la Mali-G31 MP2
+ * de la Allwinner H700 (RG35XX H) con el controlador de Knulli.
+ *
+ * Pocket Native GC/Wii — GPL-3.0-or-later.
+ *
+ * Lo que más pesa en una GPU por tiles con memoria compartida de 32 bits:
+ *   1. ancho de banda: EFB a escala ajustable, texturas de 16 bits cuando
+ *      se puede, glInvalidateFramebuffer para no leer/escribir de más;
+ *   2. llamadas de dibujo: los dibujos seguidos con el mismo estado se
+ *      juntan en un lote (un solo glDrawElements);
+ *   3. compilar shaders en juego: caché en disco de binarios de programa
+ *      y lista de precarga por juego (como los shaders.txt de Pocket Native);
+ *   4. sincronizaciones: nunca glReadPixels en el camino normal; las copias
+ *      del EFB quedan como texturas de GL (opcionalmente a RAM).
+ */
+#include "gx_gles.h"
+#include "gx_shader.h"
+#include "gx_tex.h"
+
+#include <GLES3/gl3.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+PnGpuStats pn_gpu_stats;
+
+static PnGlesConfig cfg;
+static GLuint efb_fbo, efb_color, efb_depth;
+static int efb_w, efb_h;
+static GLuint vbo, ibo, ubo_vs, ubo_ps, vao;
+static PnVsUniforms vsu;
+static PnPsUniforms psu;
+static int vsu_dirty = 1, psu_dirty = 1;
+
+/* registros de TEV: la misma dirección de BP sirve a color y a konst */
+static int16_t tev_reg[4][4];
+static uint8_t tev_konst[4][4];
+
+/* ---- buffers de streaming ------------------------------------------------- */
+#define VBO_SIZE (8u << 20)
+#define IBO_SIZE (2u << 20)
+static size_t vbo_pos, ibo_pos;
+
+static void* stream_map(GLenum target, GLuint buf, size_t size, size_t* pos, size_t need) {
+    glBindBuffer(target, buf);
+    GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT;
+    if (*pos + need > size) {
+        *pos = 0; /* vuelta al inicio: se huérfana todo el buffer */
+        flags = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
+    }
+    return glMapBufferRange(target, (GLintptr)*pos, (GLsizeiptr)need, flags);
+}
+
+/* ---- programas ------------------------------------------------------------- */
+typedef struct Program {
+    uint64_t hash;
+    PnShaderKey key;
+    GLuint prog;
+} Program;
+#define PROG_CAP 4096
+static Program programs[PROG_CAP];
+static unsigned program_count;
+static FILE* precache_list;
+
+static const char* attr_names[PN_VA_COUNT] = {"a_pos", "a_nrm", "a_bin", "a_tan", "a_clr0", "a_clr1",
+                                              "a_tex0", "a_tex1", "a_tex2", "a_tex3", "a_tex4", "a_tex5", "a_tex6", "a_tex7",
+                                              "a_mtx", "a_mtx2"};
+
+static GLuint compile(GLenum type, const char* src) {
+    GLuint sh = glCreateShader(type);
+    glShaderSource(sh, 1, &src, NULL);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetShaderInfoLog(sh, sizeof log, NULL, log);
+        fprintf(stderr, "gx_gles: shader no compila:\n%s\n", log);
+    }
+    return sh;
+}
+
+static void binary_path(char* out, size_t cap, uint64_t hash) {
+    snprintf(out, cap, "%s/%016llx.bin", cfg.shader_cache_dir, (unsigned long long)hash);
+}
+
+static int load_binary(GLuint prog, uint64_t hash) {
+    if (!cfg.shader_cache_dir) return 0;
+    char path[1024];
+    binary_path(path, sizeof path, hash);
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    GLenum format;
+    long size = 0;
+    int ok = 0;
+    if (fread(&format, sizeof format, 1, f) == 1 && fseek(f, 0, SEEK_END) == 0 && (size = ftell(f)) > (long)sizeof format) {
+        size -= (long)sizeof format;
+        void* data = malloc((size_t)size);
+        fseek(f, (long)sizeof format, SEEK_SET);
+        if (data && fread(data, 1, (size_t)size, f) == (size_t)size) {
+            glProgramBinary(prog, format, data, (GLsizei)size);
+            GLint linked = 0;
+            glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+            ok = linked; /* un binario de otro controlador se rechaza: se recompila */
+        }
+        free(data);
+    }
+    fclose(f);
+    return ok;
+}
+
+static void save_binary(GLuint prog, uint64_t hash) {
+    if (!cfg.shader_cache_dir) return;
+    GLint len = 0;
+    glGetProgramiv(prog, GL_PROGRAM_BINARY_LENGTH, &len);
+    if (len <= 0) return;
+    void* data = malloc((size_t)len);
+    GLenum format;
+    glGetProgramBinary(prog, len, NULL, &format, data);
+    char path[1024];
+    binary_path(path, sizeof path, hash);
+    FILE* f = fopen(path, "wb");
+    if (f) {
+        fwrite(&format, sizeof format, 1, f);
+        fwrite(data, 1, (size_t)len, f);
+        fclose(f);
+    }
+    free(data);
+}
+
+static GLuint build_program(const PnShaderKey* key, uint64_t hash) {
+    GLuint prog = glCreateProgram();
+    if (!load_binary(prog, hash)) {
+        static char vs[1 << 16], fs[1 << 16];
+        if (!pn_shader_vertex(key, vs, sizeof vs) || !pn_shader_fragment(key, fs, sizeof fs)) return 0;
+        GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
+        glAttachShader(prog, v);
+        glAttachShader(prog, f);
+        for (unsigned i = 0; i < PN_VA_COUNT; i++) glBindAttribLocation(prog, i, attr_names[i]);
+        glProgramParameteri(prog, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+        glLinkProgram(prog);
+        glDeleteShader(v);
+        glDeleteShader(f);
+        GLint ok = 0;
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char log[2048];
+            glGetProgramInfoLog(prog, sizeof log, NULL, log);
+            fprintf(stderr, "gx_gles: programa no enlaza:\n%s\n", log);
+            glDeleteProgram(prog);
+            return 0;
+        }
+        save_binary(prog, hash);
+        pn_gpu_stats.programs_compiled++;
+    }
+    /* bloques y samplers: fijos para todos los programas */
+    GLuint b = glGetUniformBlockIndex(prog, "VS");
+    if (b != GL_INVALID_INDEX) glUniformBlockBinding(prog, b, PN_UBO_VS_BINDING);
+    b = glGetUniformBlockIndex(prog, "PS");
+    if (b != GL_INVALID_INDEX) glUniformBlockBinding(prog, b, PN_UBO_PS_BINDING);
+    glUseProgram(prog);
+    for (int i = 0; i < 8; i++) {
+        char name[16];
+        snprintf(name, sizeof name, "s_tex[%d]", i);
+        GLint loc = glGetUniformLocation(prog, name);
+        if (loc >= 0) glUniform1i(loc, i);
+    }
+    return prog;
+}
+
+static Program* get_program(const PnShaderKey* key) {
+    uint64_t h = pn_shader_key_hash(key);
+    unsigned slot = (unsigned)h & (PROG_CAP - 1);
+    for (unsigned probe = 0; probe < PROG_CAP; probe++, slot = (slot + 1) & (PROG_CAP - 1)) {
+        Program* p = &programs[slot];
+        if (p->prog && p->hash == h && memcmp(&p->key, key, sizeof *key) == 0) return p;
+        if (!p->prog) {
+            if (program_count >= PROG_CAP * 3 / 4) return NULL;
+            p->prog = build_program(key, h);
+            if (!p->prog) return NULL;
+            p->hash = h;
+            p->key = *key;
+            program_count++;
+            if (precache_list) { fwrite(key, sizeof *key, 1, precache_list); fflush(precache_list); }
+            return p;
+        }
+    }
+    return NULL;
+}
+
+int gx_gles_precache(void (*progress)(int, int)) {
+    if (!cfg.shader_cache_dir) return 0;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/precache.keys", cfg.shader_cache_dir);
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    int total = (int)(ftell(f) / (long)sizeof(PnShaderKey));
+    fseek(f, 0, SEEK_SET);
+    PnShaderKey k;
+    int done = 0;
+    while (fread(&k, sizeof k, 1, f) == 1) {
+        FILE* keep = precache_list;
+        precache_list = NULL; /* no volver a anotar lo que ya está */
+        get_program(&k);
+        precache_list = keep;
+        if (progress) progress(++done, total);
+    }
+    fclose(f);
+    return done;
+}
+
+/* ---- caché de texturas ----------------------------------------------------- */
+typedef struct TexEntry {
+    uint32_t addr, fmt, w, h, tlut_key;
+    uint64_t hash;
+    uint64_t checked_frame, used_frame;
+    GLuint tex;
+    size_t bytes;
+    int from_efb;
+} TexEntry;
+#define TEX_CAP 2048
+static TexEntry textures[TEX_CAP];
+static uint8_t* decode_buf;
+static size_t decode_cap;
+
+static void tex_free(TexEntry* e) {
+    if (e->tex) glDeleteTextures(1, &e->tex);
+    pn_gpu_stats.texture_bytes -= e->bytes;
+    memset(e, 0, sizeof *e);
+}
+
+static void tex_evict_if_needed(void) {
+    size_t limit = (size_t)(cfg.texture_cache_mb > 0 ? cfg.texture_cache_mb : 96) << 20;
+    while (pn_gpu_stats.texture_bytes > limit) {
+        TexEntry* oldest = NULL;
+        for (unsigned i = 0; i < TEX_CAP; i++)
+            if (textures[i].tex && textures[i].used_frame < gx.frame && (!oldest || textures[i].used_frame < oldest->used_frame))
+                oldest = &textures[i];
+        if (!oldest) break;
+        tex_free(oldest);
+    }
+}
+
+static TexEntry* tex_slot(uint32_t addr) {
+    unsigned slot = (addr >> 5) & (TEX_CAP - 1);
+    for (unsigned probe = 0; probe < 16; probe++) {
+        TexEntry* e = &textures[(slot + probe) & (TEX_CAP - 1)];
+        if (!e->tex || e->addr == addr) return e;
+    }
+    /* lleno en esta zona: se recicla el menos usado */
+    TexEntry* victim = &textures[slot];
+    for (unsigned probe = 1; probe < 16; probe++) {
+        TexEntry* e = &textures[(slot + probe) & (TEX_CAP - 1)];
+        if (e->used_frame < victim->used_frame) victim = e;
+    }
+    tex_free(victim);
+    return victim;
+}
+
+static GLenum gl_wrap(unsigned w) { return w == 0 ? GL_CLAMP_TO_EDGE : w == 2 ? GL_MIRRORED_REPEAT : GL_REPEAT; }
+
+static GLuint bind_texture(unsigned map) {
+    unsigned b = map < 4 ? 0x80 + map : 0xA0 + (map - 4);
+    uint32_t mode0 = gx.bp[b], img0 = gx.bp[b + 8], img3 = gx.bp[b + 0x14], tlut = gx.bp[b + 0x18];
+    uint32_t addr = (img3 & 0xFFFFFFu) << 5;
+    unsigned w = GX_BITS(img0, 0, 10) + 1, h = GX_BITS(img0, 10, 10) + 1, fmt = GX_BITS(img0, 20, 4);
+    unsigned tlut_off = GX_BITS(tlut, 0, 10) << 9, tlut_fmt = GX_BITS(tlut, 10, 2);
+    TexEntry* e = tex_slot(addr);
+    int paletted = fmt == GX_TF_C4 || fmt == GX_TF_C8 || fmt == GX_TF_C14X2;
+    uint32_t tlut_key = paletted ? (tlut_off | (tlut_fmt << 20)) : 0;
+
+    glActiveTexture(GL_TEXTURE0 + map);
+    if (e->tex && e->addr == addr && e->from_efb) {
+        /* copia del EFB: ya vive en la GPU */
+        e->used_frame = gx.frame;
+        glBindTexture(GL_TEXTURE_2D, e->tex);
+    } else {
+        size_t gsize = gx_tex_guest_size(fmt, w, h);
+        const uint8_t* src = gx_guest_ptr(addr);
+        if (!src) return 0;
+        int same_shape = e->tex && e->addr == addr && e->fmt == fmt && e->w == w && e->h == h && e->tlut_key == tlut_key;
+        uint64_t hash = e->hash;
+        if (!same_shape || e->checked_frame != gx.frame) {
+            /* se rehace el hash a lo más una vez por cuadro */
+            hash = gx_hash64(src, gsize, fmt);
+            if (paletted) hash ^= gx_hash64(gx.tmem + tlut_off, fmt == GX_TF_C4 ? 32 : 512, 7);
+        }
+        if (!same_shape || hash != e->hash) {
+            if (e->tex && !same_shape) tex_free(e);
+            PnTexOut of = gx_tex_out_format(fmt, tlut_fmt);
+            size_t out = (size_t)w * h * gx_tex_out_bpp(of);
+            if (out > decode_cap) { decode_cap = out; decode_buf = realloc(decode_buf, decode_cap); }
+            gx_tex_decode(src, fmt, w, h, gx.tmem + tlut_off, tlut_fmt, decode_buf);
+            if (!e->tex) glGenTextures(1, &e->tex);
+            glBindTexture(GL_TEXTURE_2D, e->tex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+            if (of == PN_TEX_RGB565)
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB565, (GLsizei)w, (GLsizei)h, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, decode_buf);
+            else if (of == PN_TEX_LA8)
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE_ALPHA, (GLsizei)w, (GLsizei)h, 0, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, decode_buf);
+            else
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, decode_buf);
+            pn_gpu_stats.texture_bytes -= e->bytes;
+            e->bytes = out;
+            pn_gpu_stats.texture_bytes += out;
+            pn_gpu_stats.texture_uploads++;
+            e->addr = addr; e->fmt = fmt; e->w = w; e->h = h; e->tlut_key = tlut_key; e->from_efb = 0;
+            tex_evict_if_needed();
+        } else {
+            glBindTexture(GL_TEXTURE_2D, e->tex);
+        }
+        e->hash = hash;
+        e->checked_frame = gx.frame;
+        e->used_frame = gx.frame;
+    }
+    /* muestreo: sin mipmaps por ahora (fase 2); filtro según MODE0 */
+    unsigned mag = GX_BITS(mode0, 4, 1), min = GX_BITS(mode0, 5, 3);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (GLint)gl_wrap(GX_BITS(mode0, 0, 2)));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)gl_wrap(GX_BITS(mode0, 2, 2)));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag ? GL_LINEAR : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, (min & 1) || min == 4 ? GL_LINEAR : GL_NEAREST);
+    return e->tex;
+}
+
+/* ---- uniforms ----------------------------------------------------------------- */
+static float f32_of(uint32_t v) { float f; memcpy(&f, &v, 4); return f; }
+static uint32_t xfu(unsigned reg) { return gx.xf_regs[reg - 0x1000]; }
+static float xff(unsigned reg) { return f32_of(xfu(reg)); }
+static void rgba_u32(uint32_t c, float* out) {
+    out[0] = (float)(c >> 24) / 255.f; out[1] = (float)((c >> 16) & 255) / 255.f;
+    out[2] = (float)((c >> 8) & 255) / 255.f; out[3] = (float)(c & 255) / 255.f;
+}
+
+static void update_vs_uniforms(void) {
+    memcpy(vsu.posmtx, gx.xf_mem, sizeof vsu.posmtx);
+    for (unsigned r = 0; r < 96; r++) {
+        float* row = &vsu.nrmmtx[0][0][0] + 4 * r;
+        memcpy(row, &gx.xf_mem[0x400 + 3 * r], 12);
+        row[3] = 0;
+    }
+    memcpy(vsu.postmtx, &gx.xf_mem[0x500], sizeof vsu.postmtx);
+    for (unsigned l = 0; l < 8; l++) {
+        const float* L = &gx.xf_mem[0x600 + 16 * l];
+        uint32_t col;
+        memcpy(&col, &L[3], 4);
+        rgba_u32(col, vsu.light_color[l]);
+        memcpy(vsu.light_cos[l], &L[4], 12);
+        memcpy(vsu.light_dist[l], &L[7], 12);
+        memcpy(vsu.light_pos[l], &L[10], 12);
+        memcpy(vsu.light_dir[l], &L[13], 12);
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        rgba_u32(xfu(0x100A + i), vsu.ambient[i]);
+        rgba_u32(xfu(0x100C + i), vsu.material[i]);
+    }
+    /* proyección de GX, guardada por columnas */
+    float p[6];
+    for (int i = 0; i < 6; i++) p[i] = xff(0x1020 + (unsigned)i);
+    memset(vsu.proj, 0, sizeof vsu.proj);
+    if (xfu(0x1026) == 0) { /* perspectiva */
+        vsu.proj[0][0] = p[0]; vsu.proj[2][0] = p[1];
+        vsu.proj[1][1] = p[2]; vsu.proj[2][1] = p[3];
+        vsu.proj[2][2] = p[4]; vsu.proj[3][2] = p[5];
+        vsu.proj[2][3] = -1.f;
+    } else { /* ortográfica */
+        vsu.proj[0][0] = p[0]; vsu.proj[3][0] = p[1];
+        vsu.proj[1][1] = p[2]; vsu.proj[3][1] = p[3];
+        vsu.proj[2][2] = p[4]; vsu.proj[3][2] = p[5];
+        vsu.proj[3][3] = 1.f;
+    }
+    float sx = xff(0x101A), sy = xff(0x101B), sz = xff(0x101C), oz = xff(0x101F);
+    vsu.depth[0] = sz / 16777215.f;
+    vsu.depth[1] = oz / 16777215.f;
+    vsu.depth[2] = sy < 0 ? -1.f : 1.f;
+    vsu.depth[3] = sx < 0 ? -1.f : 1.f;
+    uint32_t a = gx.cp_matindex_a, b = gx.cp_matindex_b;
+    unsigned def[12] = {GX_BITS(a, 0, 6), GX_BITS(a, 6, 6), GX_BITS(a, 12, 6), GX_BITS(a, 18, 6), GX_BITS(a, 24, 6),
+                        GX_BITS(b, 0, 6), GX_BITS(b, 6, 6), GX_BITS(b, 12, 6), GX_BITS(b, 18, 6), 0, 0, 0};
+    memcpy(vsu.defmtx, def, sizeof def);
+    glBindBuffer(GL_UNIFORM_BUFFER, ubo_vs);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof vsu, &vsu, GL_STREAM_DRAW); /* huérfano: sin esperar a la GPU */
+}
+
+static float fog_float(uint32_t v) { return f32_of(v << 12); }
+
+static void update_ps_uniforms(void) {
+    for (int i = 0; i < 4; i++)
+        for (int c = 0; c < 4; c++) {
+            psu.reg[i][c] = (float)tev_reg[i][c] / 255.f;
+            psu.konst[i][c] = (float)tev_konst[i][c] / 255.f;
+        }
+    psu.alpha_ref[0] = (float)GX_BITS(gx.bp[0xF3], 0, 8);
+    psu.alpha_ref[1] = (float)GX_BITS(gx.bp[0xF3], 8, 8);
+    psu.fog[0] = fog_float(gx.bp[0xEE] & 0xFFFFFu) * 16777216.f;
+    psu.fog[1] = (float)(gx.bp[0xEF] & 0xFFFFFFu);
+    psu.fog[2] = (float)(1u << GX_BITS(gx.bp[0xF0], 0, 5));
+    psu.fog[3] = fog_float(gx.bp[0xF1] & 0xFFFFFu);
+    uint32_t fc = gx.bp[0xF2];
+    psu.fog_color[0] = (float)GX_BITS(fc, 16, 8) / 255.f;
+    psu.fog_color[1] = (float)GX_BITS(fc, 8, 8) / 255.f;
+    psu.fog_color[2] = (float)GX_BITS(fc, 0, 8) / 255.f;
+    psu.dst_alpha[0] = (float)GX_BITS(gx.bp[0x42], 8, 1);
+    psu.dst_alpha[1] = (float)GX_BITS(gx.bp[0x42], 0, 8) / 255.f;
+    glBindBuffer(GL_UNIFORM_BUFFER, ubo_ps);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof psu, &psu, GL_STREAM_DRAW);
+}
+
+static void on_bp(uint32_t reg, uint32_t old) {
+    (void)old;
+    if (reg >= 0xE0 && reg <= 0xE7) {
+        uint32_t v = gx.bp[reg];
+        unsigned i = (reg - 0xE0) / 2;
+        int konst = GX_BITS(v, 23, 1);
+        int16_t lo = (int16_t)(GX_BITS(v, 0, 11) << 5) >> 5, hi = (int16_t)(GX_BITS(v, 12, 11) << 5) >> 5;
+        if (konst) {
+            if (reg & 1) { tev_konst[i][2] = (uint8_t)lo; tev_konst[i][1] = (uint8_t)hi; }
+            else { tev_konst[i][0] = (uint8_t)lo; tev_konst[i][3] = (uint8_t)hi; }
+        } else {
+            if (reg & 1) { tev_reg[i][2] = lo; tev_reg[i][1] = hi; }
+            else { tev_reg[i][0] = lo; tev_reg[i][3] = hi; }
+        }
+        psu_dirty = 1;
+    } else if (reg == 0xF3 || (reg >= 0xEE && reg <= 0xF2) || reg == 0x42) {
+        psu_dirty = 1;
+    }
+}
+
+/* ---- estado de dibujo ----------------------------------------------------------- */
+static GLenum blend_factor(unsigned f, int is_src, int dst_has_alpha) {
+    switch (f) {
+    case 0: return GL_ZERO;
+    case 1: return GL_ONE;
+    case 2: return is_src ? GL_DST_COLOR : GL_SRC_COLOR;
+    case 3: return is_src ? GL_ONE_MINUS_DST_COLOR : GL_ONE_MINUS_SRC_COLOR;
+    case 4: return GL_SRC_ALPHA;
+    case 5: return GL_ONE_MINUS_SRC_ALPHA;
+    case 6: return dst_has_alpha ? GL_DST_ALPHA : GL_ONE;
+    default: return dst_has_alpha ? GL_ONE_MINUS_DST_ALPHA : GL_ZERO;
+    }
+}
+
+static void apply_pe_state(void) {
+    uint32_t z = gx.bp[0x40], cm = gx.bp[0x41];
+    int dst_alpha = GX_BITS(gx.bp[0x43], 0, 3) == 1; /* RGBA6_Z24 */
+    if (GX_BITS(z, 0, 1)) {
+        static const GLenum f[8] = {GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL, GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(f[GX_BITS(z, 1, 3)]);
+    } else {
+        glDisable(GL_DEPTH_TEST);
+    }
+    glDepthMask(GX_BITS(z, 4, 1) ? GL_TRUE : GL_FALSE);
+    GLboolean cu = GX_BITS(cm, 3, 1) ? GL_TRUE : GL_FALSE, au = (GX_BITS(cm, 4, 1) && dst_alpha) ? GL_TRUE : GL_FALSE;
+    glColorMask(cu, cu, cu, au);
+    if (GX_BITS(cm, 11, 1)) { /* resta: dst - src */
+        glEnable(GL_BLEND);
+        glBlendEquation(GL_FUNC_REVERSE_SUBTRACT);
+        glBlendFunc(GL_ONE, GL_ONE);
+    } else if (GX_BITS(cm, 0, 1)) {
+        glEnable(GL_BLEND);
+        glBlendEquation(GL_FUNC_ADD);
+        glBlendFunc(blend_factor(GX_BITS(cm, 8, 3), 1, dst_alpha), blend_factor(GX_BITS(cm, 5, 3), 0, dst_alpha));
+    } else if (GX_BITS(cm, 1, 1)) {
+        /* GLES no tiene logic op: solo CLEAR/COPY/SET, lo demás se dibuja normal */
+        unsigned op = GX_BITS(cm, 12, 4);
+        glEnable(GL_BLEND);
+        glBlendEquation(GL_FUNC_ADD);
+        if (op == 0) glBlendFunc(GL_ZERO, GL_ZERO);
+        else if (op == 15) { glBlendColor(1, 1, 1, 1); glBlendFunc(GL_CONSTANT_COLOR, GL_ZERO); }
+        else glBlendFunc(GL_ONE, GL_ZERO);
+    } else {
+        glDisable(GL_BLEND);
+    }
+    /* recorte de caras: el frente de GX es horario en pantalla (y hacia abajo) */
+    unsigned cull = GX_BITS(gx.bp[0x00], 14, 2);
+    float sx = xff(0x101A), sy = xff(0x101B);
+    int odd = (sx < 0) ^ (sy > 0);
+    glFrontFace(odd ? GL_CW : GL_CCW);
+    if (cull == 0) glDisable(GL_CULL_FACE);
+    else {
+        glEnable(GL_CULL_FACE);
+        glCullFace(cull == 1 ? GL_FRONT : cull == 2 ? GL_BACK : GL_FRONT_AND_BACK);
+    }
+}
+
+static void apply_viewport_scissor(void) {
+    float s = cfg.efb_scale;
+    float sx = xff(0x101A), sy = xff(0x101B), ox = xff(0x101D), oy = xff(0x101E);
+    float ax = sx < 0 ? -sx : sx, ay = sy < 0 ? -sy : sy;
+    glViewport((GLint)((ox - 342.f - ax) * s), (GLint)((oy - 342.f - ay) * s), (GLsizei)(2.f * ax * s), (GLsizei)(2.f * ay * s));
+    uint32_t tl = gx.bp[0x20], br = gx.bp[0x21], off = gx.bp[0x59];
+    int offx = (int)GX_BITS(off, 0, 10) * 2 - 342, offy = (int)GX_BITS(off, 10, 10) * 2 - 342;
+    int x0 = (int)GX_BITS(tl, 12, 11) - 342 - offx, y0 = (int)GX_BITS(tl, 0, 11) - 342 - offy;
+    int x1 = (int)GX_BITS(br, 12, 11) - 342 - offx + 1, y1 = (int)GX_BITS(br, 0, 11) - 342 - offy + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    glEnable(GL_SCISSOR_TEST);
+    glScissor((GLint)(x0 * s), (GLint)(y0 * s), (GLsizei)((x1 > x0 ? x1 - x0 : 0) * s), (GLsizei)((y1 > y0 ? y1 - y0 : 0) * s));
+}
+
+/* ---- lotes ------------------------------------------------------------------------ */
+enum { CLASS_TRIS, CLASS_LINES, CLASS_POINTS };
+static struct {
+    int active, cls;
+    uint32_t fmt_key;
+    const GxHostFormat* fmt;
+    size_t vbase;    /* bytes en el VBO donde empieza el lote */
+    unsigned verts;  /* vértices en el lote */
+    size_t ibase;    /* bytes en el IBO */
+    unsigned indices;
+} batch;
+
+static void bind_attributes(const GxHostFormat* f, size_t base) {
+    for (unsigned a = 0; a < PN_VA_COUNT; a++) {
+        if (f->offset[a] == 0xFF) { glDisableVertexAttribArray(a); continue; }
+        glEnableVertexAttribArray(a);
+        const void* off = (const void*)(base + f->offset[a]);
+        if (a == PN_VA_MTX || a == PN_VA_MTX2) glVertexAttribIPointer(a, 4, GL_UNSIGNED_BYTE, f->stride, off);
+        else if (a == PN_VA_CLR0 || a == PN_VA_CLR1) glVertexAttribPointer(a, 4, GL_UNSIGNED_BYTE, GL_TRUE, f->stride, off);
+        else glVertexAttribPointer(a, f->components[a], GL_FLOAT, GL_FALSE, f->stride, off);
+    }
+}
+
+static void flush_batch(void) {
+    if (!batch.active || !batch.indices) { batch.active = 0; return; }
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    bind_attributes(batch.fmt, batch.vbase);
+    GLenum mode = batch.cls == CLASS_TRIS ? GL_TRIANGLES : batch.cls == CLASS_LINES ? GL_LINES : GL_POINTS;
+    glDrawElements(mode, (GLsizei)batch.indices, GL_UNSIGNED_SHORT, (const void*)batch.ibase);
+    pn_gpu_stats.batches++;
+    batch.active = 0;
+}
+
+static unsigned index_count(unsigned prim, unsigned n) {
+    switch (prim) {
+    case GX_QUADS: case GX_QUADS2: return n / 4 * 6;
+    case GX_TRIANGLES: return n / 3 * 3;
+    case GX_TRISTRIP: case GX_TRIFAN: return n >= 3 ? (n - 2) * 3 : 0;
+    case GX_LINES: return n / 2 * 2;
+    case GX_LINESTRIP: return n >= 2 ? (n - 1) * 2 : 0;
+    default: return n;
+    }
+}
+
+static void write_indices(uint16_t* o, unsigned prim, unsigned n, unsigned b) {
+    switch (prim) {
+    case GX_QUADS: case GX_QUADS2:
+        for (unsigned q = 0; q + 3 < n; q += 4) {
+            *o++ = (uint16_t)(b + q); *o++ = (uint16_t)(b + q + 1); *o++ = (uint16_t)(b + q + 2);
+            *o++ = (uint16_t)(b + q); *o++ = (uint16_t)(b + q + 2); *o++ = (uint16_t)(b + q + 3);
+        }
+        break;
+    case GX_TRISTRIP:
+        for (unsigned i = 2; i < n; i++) { /* alternar para mantener la orientación */
+            if (i & 1) { *o++ = (uint16_t)(b + i - 1); *o++ = (uint16_t)(b + i - 2); }
+            else { *o++ = (uint16_t)(b + i - 2); *o++ = (uint16_t)(b + i - 1); }
+            *o++ = (uint16_t)(b + i);
+        }
+        break;
+    case GX_TRIFAN:
+        for (unsigned i = 2; i < n; i++) { *o++ = (uint16_t)b; *o++ = (uint16_t)(b + i - 1); *o++ = (uint16_t)(b + i); }
+        break;
+    case GX_LINESTRIP:
+        for (unsigned i = 1; i < n; i++) { *o++ = (uint16_t)(b + i - 1); *o++ = (uint16_t)(b + i); }
+        break;
+    default:
+        for (unsigned i = 0, m = index_count(prim, n); i < m; i++) *o++ = (uint16_t)(b + i);
+        break;
+    }
+}
+
+static void bind_state_for_draw(const GxDraw* d) {
+    if (gx.dirty & (GX_DIRTY_MATRICES | GX_DIRTY_LIGHTS | GX_DIRTY_VIEWPORT | GX_DIRTY_TEXGEN)) vsu_dirty = 1;
+    if (vsu_dirty) { update_vs_uniforms(); vsu_dirty = 0; }
+    if (psu_dirty) { update_ps_uniforms(); psu_dirty = 0; }
+    if (gx.dirty & (GX_DIRTY_PE | GX_DIRTY_VIEWPORT)) apply_pe_state();
+    if (gx.dirty & (GX_DIRTY_VIEWPORT | GX_DIRTY_SCISSOR)) apply_viewport_scissor();
+    PnShaderKey key;
+    pn_shader_key_from_state(&gx, d->fmt, &key);
+    Program* p = get_program(&key);
+    if (p) glUseProgram(p->prog);
+    /* texturas de las etapas que las usan */
+    unsigned stages = GX_BITS(gx.bp[0], 10, 4) + 1;
+    unsigned used = 0;
+    for (unsigned st = 0; st < stages; st++) {
+        uint32_t tref = gx.bp[0x28 + st / 2];
+        unsigned sh = (st & 1) ? 12 : 0;
+        if (GX_BITS(tref, sh + 6, 1)) used |= 1u << GX_BITS(tref, sh, 3);
+    }
+    for (unsigned m = 0; m < 8; m++)
+        if (used & (1u << m)) bind_texture(m);
+    gx.dirty = 0;
+}
+
+static void gles_draw(const GxDraw* d) {
+    pn_gpu_stats.draws++;
+    int cls = (d->primitive == GX_LINES || d->primitive == GX_LINESTRIP) ? CLASS_LINES : d->primitive == GX_POINTS ? CLASS_POINTS : CLASS_TRIS;
+    unsigned nidx = index_count(d->primitive, d->count);
+    if (!nidx) return;
+    size_t vbytes = (size_t)d->count * d->fmt->stride;
+    /* ¿se puede añadir al lote actual? mismo estado, mismo formato, misma clase */
+    int join = batch.active && gx.dirty == 0 && !psu_dirty && batch.fmt_key == d->fmt->key && batch.fmt == d->fmt &&
+               batch.cls == cls && batch.verts + d->count <= 65535 && vbo_pos + vbytes <= VBO_SIZE &&
+               ibo_pos + nidx * 2 <= IBO_SIZE && vbo_pos == batch.vbase + (size_t)batch.verts * d->fmt->stride;
+    if (!join) {
+        flush_batch();
+        bind_state_for_draw(d);
+    }
+    void* vdst = stream_map(GL_ARRAY_BUFFER, vbo, VBO_SIZE, &vbo_pos, vbytes);
+    if (!vdst) return;
+    memcpy(vdst, d->vertices, vbytes);
+    glUnmapBuffer(GL_ARRAY_BUFFER);
+    if (!join || vbo_pos == 0) {
+        flush_batch();
+        batch.active = 1; batch.cls = cls; batch.fmt = d->fmt; batch.fmt_key = d->fmt->key;
+        batch.vbase = vbo_pos; batch.verts = 0;
+        if (ibo_pos + nidx * 2 > IBO_SIZE) ibo_pos = IBO_SIZE; /* forzar vuelta */
+        batch.indices = 0;
+        batch.ibase = 0; /* se fija al escribir los índices */
+    }
+    uint16_t* idst = stream_map(GL_ELEMENT_ARRAY_BUFFER, ibo, IBO_SIZE, &ibo_pos, nidx * 2);
+    if (!idst) return;
+    if (batch.indices == 0) batch.ibase = ibo_pos;
+    write_indices(idst, d->primitive, d->count, batch.verts);
+    glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+    vbo_pos += vbytes;
+    ibo_pos += nidx * 2;
+    batch.verts += d->count;
+    batch.indices += nidx;
+}
+
+/* ---- copias del EFB y presentación ----------------------------------------------------- */
+static void present_xfb(int sx, int sy, int sw, int sh) {
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, efb_fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    const GLenum color = GL_COLOR;
+    glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &color); /* no hay que leer el cuadro anterior */
+    glDisable(GL_SCISSOR_TEST);
+    /* encajar manteniendo 4:3 en el panel */
+    int W = cfg.screen_w, H = cfg.screen_h;
+    int dw = W, dh = W * sh / (sw ? sw : 1);
+    if (dh > H) { dh = H; dw = H * sw / (sh ? sh : 1); }
+    int dx = (W - dw) / 2, dy = (H - dh) / 2;
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    float s = cfg.efb_scale;
+    /* el EFB tiene la fila 0 arriba: se voltea al copiar a pantalla */
+    glBlitFramebuffer((GLint)(sx * s), (GLint)(sy * s), (GLint)((sx + sw) * s), (GLint)((sy + sh) * s),
+                      dx, dy + dh, dx + dw, dy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
+    if (cfg.present) cfg.present();
+    gx.frame++;
+    pn_gpu_stats.frames++;
+    gx.dirty |= GX_DIRTY_SCISSOR | GX_DIRTY_VIEWPORT;
+}
+
+static void gles_efb_copy(void) {
+    flush_batch();
+    uint32_t src = gx.bp[0x49], size = gx.bp[0x4A], trig = gx.bp[0x52];
+    int sx = (int)GX_BITS(src, 0, 10), sy = (int)GX_BITS(src, 10, 10);
+    int sw = (int)GX_BITS(size, 0, 10) + 1, sh = (int)GX_BITS(size, 10, 10) + 1;
+    uint32_t dest = (gx.bp[0x4B] & 0xFFFFFFu) << 5;
+    pn_gpu_stats.efb_copies++;
+    float s = cfg.efb_scale;
+
+    if (GX_BITS(trig, 14, 1)) {
+        present_xfb(sx, sy, sw, sh);
+    } else {
+        /* a textura: queda en la GPU con la dirección de destino como clave */
+        int half = GX_BITS(trig, 9, 1);
+        int tw = half ? sw / 2 : sw, th = half ? sh / 2 : sh;
+        TexEntry* e = tex_slot(dest);
+        if (e->tex && (!e->from_efb || e->w != (unsigned)tw || e->h != (unsigned)th)) tex_free(e);
+        if (!e->tex) {
+            glGenTextures(1, &e->tex);
+            glBindTexture(GL_TEXTURE_2D, e->tex);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, (GLsizei)(tw * s), (GLsizei)(th * s));
+            e->bytes = (size_t)(tw * s) * (size_t)(th * s) * 4;
+            pn_gpu_stats.texture_bytes += e->bytes;
+        }
+        e->addr = dest; e->w = (unsigned)tw; e->h = (unsigned)th; e->from_efb = 1; e->used_frame = gx.frame;
+        static GLuint copy_fbo;
+        if (!copy_fbo) glGenFramebuffers(1, &copy_fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, copy_fbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, e->tex, 0);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, efb_fbo);
+        glDisable(GL_SCISSOR_TEST);
+        glBlitFramebuffer((GLint)(sx * s), (GLint)(sy * s), (GLint)((sx + sw) * s), (GLint)((sy + sh) * s),
+                          0, 0, (GLint)(tw * s), (GLint)(th * s), GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
+        gx.dirty |= GX_DIRTY_SCISSOR | GX_DIRTY_TEXTURES;
+        /* efb_copy_to_ram (fase 2): glReadPixels a un PBO y codificar al
+         * formato de GX en el destino, solo para juegos que lo necesiten */
+    }
+    if (GX_BITS(trig, 11, 1)) { /* borrar el EFB después de copiar */
+        uint32_t ar = gx.bp[0x4F], gb = gx.bp[0x50], z = gx.bp[0x51] & 0xFFFFFFu;
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthMask(GL_TRUE);
+        glClearColor((float)GX_BITS(ar, 0, 8) / 255.f, (float)GX_BITS(gb, 8, 8) / 255.f, (float)GX_BITS(gb, 0, 8) / 255.f,
+                     (float)GX_BITS(ar, 8, 8) / 255.f);
+        glClearDepthf((float)z / 16777215.f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        gx.dirty |= GX_DIRTY_PE | GX_DIRTY_SCISSOR;
+    }
+}
+
+static void gles_sync(void) { flush_batch(); }
+
+static GxBackend gles_backend = {gles_draw, gles_efb_copy, on_bp, gles_sync};
+const GxBackend* gx_gles_backend(void) { return &gles_backend; }
+
+int gx_gles_init(const PnGlesConfig* c) {
+    cfg = *c;
+    if (cfg.efb_scale <= 0) cfg.efb_scale = 1.0f;
+    efb_w = (int)(640 * cfg.efb_scale);
+    efb_h = (int)(528 * cfg.efb_scale);
+    glGenFramebuffers(1, &efb_fbo);
+    glGenRenderbuffers(1, &efb_color);
+    glGenRenderbuffers(1, &efb_depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, efb_color);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, efb_w, efb_h);
+    glBindRenderbuffer(GL_RENDERBUFFER, efb_depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, efb_w, efb_h);
+    glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, efb_color);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, efb_depth);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        fprintf(stderr, "gx_gles: EFB incompleto\n");
+        return -1;
+    }
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, VBO_SIZE, NULL, GL_STREAM_DRAW);
+    glGenBuffers(1, &ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, IBO_SIZE, NULL, GL_STREAM_DRAW);
+    glGenBuffers(1, &ubo_vs);
+    glGenBuffers(1, &ubo_ps);
+    glBindBuffer(GL_UNIFORM_BUFFER, ubo_vs);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof vsu, NULL, GL_STREAM_DRAW);
+    glBindBuffer(GL_UNIFORM_BUFFER, ubo_ps);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof psu, NULL, GL_STREAM_DRAW);
+    glBindBufferBase(GL_UNIFORM_BUFFER, PN_UBO_VS_BINDING, ubo_vs);
+    glBindBufferBase(GL_UNIFORM_BUFFER, PN_UBO_PS_BINDING, ubo_ps);
+    glDisable(GL_DITHER);
+    if (cfg.shader_cache_dir) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s/precache.keys", cfg.shader_cache_dir);
+        precache_list = fopen(path, "ab");
+    }
+    return 0;
+}
+
+void gx_gles_shutdown(void) {
+    flush_batch();
+    if (precache_list) fclose(precache_list);
+    precache_list = NULL;
+    for (unsigned i = 0; i < TEX_CAP; i++) if (textures[i].tex) tex_free(&textures[i]);
+    for (unsigned i = 0; i < PROG_CAP; i++) if (programs[i].prog) glDeleteProgram(programs[i].prog);
+    memset(programs, 0, sizeof programs);
+    program_count = 0;
+}

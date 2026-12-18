@@ -1,0 +1,401 @@
+/* hw.c — registros de hardware de GameCube, reloj de eventos y excepciones.
+ *
+ * Pocket Native GC/Wii — GPL-3.0-or-later.
+ * Mapa de registros según YAGCD y WiiBrew (documentación pública).
+ *
+ * El SO de Nintendo viaja dentro de cada DOL y ya está recompilado: no se
+ * reemplaza ninguna función del SDK. Aquí solo se responde como el hardware
+ * a lo que ese SO lee y escribe. Por eso sirve para cualquier juego, no
+ * para uno solo (WiiCompiled, en cambio, reemplaza funciones de Mario Kart).
+ *
+ * Cada bloque guarda sus registros como bytes big-endian (los juegos los
+ * leen con lhz, lwz o lbz indistintamente) y una escritura llama al
+ * manejador del bloque con el desplazamiento alineado.
+ */
+#include "hw.h"
+#include "../cpu/pn_mem.h"
+#include "../cpu/pn_run.h"
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+
+static PnHwConfig cfg;
+static CPUState* cpu;
+
+enum { B_CP, B_PE, B_VI, B_PI, B_MI, B_DSP, B_DI, B_SI, B_EXI, B_AI, B_HW, B_COUNT };
+static uint8_t regs[B_COUNT][0x400];
+
+static uint32_t rd32(int b, unsigned off) {
+    const uint8_t* p = regs[b] + off;
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+static uint16_t rd16(int b, unsigned off) { return (uint16_t)((regs[b][off] << 8) | regs[b][off + 1]); }
+static void wr32(int b, unsigned off, uint32_t v) {
+    uint8_t* p = regs[b] + off;
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+static void wr16(int b, unsigned off, uint16_t v) { regs[b][off] = (uint8_t)(v >> 8); regs[b][off + 1] = (uint8_t)v; }
+
+/* ---- interrupciones de PI ---------------------------------------------------- */
+static _Atomic uint32_t pi_cause; /* la GPU (otro hilo) también levanta causas */
+void hw_raise(uint32_t c) { atomic_fetch_or(&pi_cause, c); }
+void hw_lower(uint32_t c) { atomic_fetch_and(&pi_cause, ~c); }
+
+/* ---- reloj ---------------------------------------------------------------------- */
+static uint64_t cycles;          /* ciclos del CPU invitado desde el arranque */
+static s64 last_slice;
+static uint64_t next_vi, vi_period;
+static uint64_t next_ai;         /* fin del DMA de audio en curso */
+static uint64_t ai_period;
+static int32_t dec_value;
+static int dec_armed;
+static uint64_t dec_set_at;
+static uint32_t spr_store[1024];
+#define TB_DIV 12u /* timebase = bus/4: 486/12 = 40.5 MHz, 729/12 = 60.75 MHz */
+
+static uint32_t dec_now(void) { return (uint32_t)(dec_value - (int32_t)((cycles - dec_set_at) / TB_DIV)); }
+
+static u32 spr_read(CPUState* c, u16 spr, u32 cia) {
+    (void)c; (void)cia;
+    if (spr == 22) return dec_now();
+    return spr_store[spr & 1023];
+}
+static void spr_write(CPUState* c, u16 spr, u32 v, u32 cia) {
+    (void)c; (void)cia;
+    if (spr == 22) { dec_value = (int32_t)v; dec_set_at = cycles; dec_armed = 1; }
+    spr_store[spr & 1023] = v;
+}
+
+s64 pn_events_slice(void) {
+    uint64_t next = next_vi;
+    if (next_ai && next_ai < next) next = next_ai;
+    /* el decrementador: cuántos ciclos hasta que cruce cero */
+    int32_t d = (int32_t)dec_now();
+    if (d > 0) {
+        uint64_t at = cycles + (uint64_t)d * TB_DIV;
+        if (at < next) next = at;
+    }
+    s64 s = next > cycles ? (s64)(next - cycles) : 1;
+    if (s > 4000) s = 4000; /* granularidad del timebase y de las interrupciones */
+    last_slice = s;
+    return s;
+}
+
+static void ai_dma_done(void);
+
+#define EXC_EXTERNAL 0x40000000u
+#define EXC_DECREMENTER 0x20000000u
+
+void pn_events_advance(CPUState* ctx) {
+    s64 used = last_slice - ctx->downcount;
+    cycles += (uint64_t)(used > 0 ? used : 0);
+    ctx->timebase = cycles / TB_DIV;
+
+    if (cycles >= next_vi) {
+        next_vi += vi_period;
+        /* DI0: interrupción de pantalla al principio del cuadro */
+        uint32_t di0 = rd32(B_VI, 0x30);
+        if (di0 & (1u << 28)) { wr32(B_VI, 0x30, di0 | 0x80000000u); hw_raise(PI_INT_VI); }
+        if (cfg.vi_frame) cfg.vi_frame();
+    }
+    if (next_ai && cycles >= next_ai) ai_dma_done();
+
+    if (!(ctx->msr & 0x8000u)) return; /* MSR[EE] apagado */
+    uint32_t mask = rd32(B_PI, 0x04);
+    if (atomic_load(&pi_cause) & mask) {
+        ppc_take_exception(ctx, EXC_EXTERNAL, 0x500, ctx->pc, 0);
+    } else if ((int32_t)dec_now() < 0 && dec_armed) {
+        /* una sola vez por cruce: se rearma cuando el SO vuelva a escribir DEC */
+        dec_armed = 0;
+        ppc_take_exception(ctx, EXC_DECREMENTER, 0x900, ctx->pc, 0);
+    }
+}
+
+/* ---- PE: la GPU avisa ----------------------------------------------------------- */
+void hw_pe_finish(void) {
+    uint16_t sr = rd16(B_PE, 0x0A);
+    wr16(B_PE, 0x0A, sr | 0x8);
+    if (sr & 0x2) hw_raise(PI_INT_PE_FINISH);
+}
+void hw_pe_token(uint16_t t) {
+    wr16(B_PE, 0x0E, t);
+    uint16_t sr = rd16(B_PE, 0x0A);
+    wr16(B_PE, 0x0A, sr | 0x4);
+    if (sr & 0x1) hw_raise(PI_INT_PE_TOKEN);
+}
+
+/* ---- SI: mandos de GameCube -------------------------------------------------------- */
+static PnPad pads[4];
+void hw_set_pad(int port, const PnPad* p) { if (port >= 0 && port < 4) pads[port] = *p; }
+
+static void si_pad_words(int ch, uint32_t* hi, uint32_t* lo) {
+    const PnPad* p = &pads[ch];
+    /* byte0: 0 0 0 Start Y X B A | byte1: 1 L R Z Arriba Abajo Der Izq */
+    uint32_t b = p->buttons;
+    uint32_t b0 = (b >> 8) & 0x1F, b1 = 0x80 | (b & 0x7F);
+    *hi = (b0 << 24) | (b1 << 16) | ((uint32_t)p->sx << 8) | p->sy;
+    *lo = ((uint32_t)p->cx << 24) | ((uint32_t)p->cy << 16) | ((uint32_t)p->l << 8) | p->r;
+}
+
+static void si_transfer(void) {
+    uint32_t csr = rd32(B_SI, 0x34);
+    int ch = (int)((csr >> 1) & 3);
+    uint8_t* buf = regs[B_SI] + 0x80;
+    uint8_t cmd = buf[0];
+    int ok = pads[ch].connected;
+    if (ok) {
+        if (cmd == 0x00 || cmd == 0xFF) { buf[0] = 0x09; buf[1] = 0x00; buf[2] = 0x00; } /* mando estándar */
+        else if (cmd == 0x41 || cmd == 0x42) {
+            uint32_t hi, lo;
+            PnPad centre = {0, 128, 128, 128, 128, 0, 0, 1};
+            PnPad keep = pads[ch];
+            pads[ch] = centre;
+            si_pad_words(ch, &hi, &lo);
+            pads[ch] = keep;
+            buf[0] = 0x00; buf[1] = 0x80;
+            buf[2] = 128; buf[3] = 128; buf[4] = 128; buf[5] = 128; buf[6] = 0; buf[7] = 0; buf[8] = 0; buf[9] = 0;
+        }
+    }
+    csr &= ~1u;            /* TSTART listo */
+    csr |= 0x80000000u;    /* TCINT */
+    if (!ok) csr |= 0x20000000u; /* COMERR: sin respuesta */
+    wr32(B_SI, 0x34, csr);
+    if (csr & 0x40000000u) hw_raise(PI_INT_SI);
+}
+
+/* ---- DI de GameCube: lecturas del disco ------------------------------------------------ */
+static void di_command(void) {
+    uint32_t c0 = rd32(B_DI, 0x08), c1 = rd32(B_DI, 0x0C), c2 = rd32(B_DI, 0x10);
+    uint32_t mar = rd32(B_DI, 0x14) & 0x03FFFFE0u, len = rd32(B_DI, 0x18);
+    switch (c0 >> 24) {
+    case 0xA8: /* leer */
+        if (len) disc_read((uint64_t)c1 << 2, pn_host(mar), c2 < len ? c2 : len);
+        wr32(B_DI, 0x18, 0);
+        break;
+    case 0x12: /* inquiry */
+        memset(pn_host(mar), 0, len > 0x20 ? 0x20 : len);
+        wr32(B_DI, 0x18, 0);
+        break;
+    case 0xE0: wr32(B_DI, 0x20, 0); break; /* estado de error: ninguno */
+    default: break; /* buscar, parar motor, streaming de audio: no hace falta */
+    }
+    wr32(B_DI, 0x1C, rd32(B_DI, 0x1C) & ~1u);
+    uint32_t sr = rd32(B_DI, 0x00) | 0x10; /* TCINT */
+    wr32(B_DI, 0x00, sr);
+    if (sr & 0x08) hw_raise(PI_INT_DI);
+}
+
+/* ---- DSP y AI ---------------------------------------------------------------------- */
+/* El DSP real corre un microcódigo (AX, Zelda, JAC) que mezcla el audio.
+ * Fase 1: solo el saludo de arranque y los tiempos del DMA de audio, que
+ * es lo que el SO necesita para no colgarse. La mezcla AX en HLE (con
+ * NEON) es la fase 3 del plan. */
+static uint32_t dsp_mail_out[16];
+static int dsp_mail_head, dsp_mail_count;
+static void dsp_send(uint32_t m) {
+    if (dsp_mail_count < 16) dsp_mail_out[(dsp_mail_head + dsp_mail_count++) & 15] = m;
+}
+static void (*audio_sink)(const int16_t* be_stereo, unsigned frames, unsigned rate);
+void hw_set_audio_sink(void (*sink)(const int16_t*, unsigned, unsigned)) { audio_sink = sink; }
+
+static void ai_dma_start(void) {
+    uint32_t blocks = rd16(B_DSP, 0x36) & 0x7FFFu;
+    unsigned rate = (rd32(B_AI, 0x00) & 0x40) ? 48000 : 32000;
+    uint64_t frames = (uint64_t)blocks * 32 / 4;
+    ai_period = frames * (uint64_t)cfg.cpu_hz / rate;
+    next_ai = cycles + (ai_period ? ai_period : 1000);
+}
+static void ai_dma_done(void) {
+    uint32_t addr = ((uint32_t)(rd16(B_DSP, 0x30) & 0x3FF) << 16) | (rd16(B_DSP, 0x32) & 0xFFE0u);
+    uint32_t blocks = rd16(B_DSP, 0x36) & 0x7FFFu;
+    if (audio_sink && blocks) audio_sink((const int16_t*)pn_host(addr), blocks * 8, (rd32(B_AI, 0x00) & 0x40) ? 48000 : 32000);
+    uint16_t cr = rd16(B_DSP, 0x0A);
+    wr16(B_DSP, 0x0A, cr | 0x08); /* AIDINT */
+    if (cr & 0x10) hw_raise(PI_INT_DSP);
+    if (rd16(B_DSP, 0x36) & 0x8000u) next_ai = cycles + (ai_period ? ai_period : 1000);
+    else next_ai = 0;
+}
+
+/* ---- lecturas y escrituras ------------------------------------------------------------ */
+static int block_of(uint32_t ea, unsigned* off) {
+    uint32_t a = ea & 0x00FFFFFFu;
+    int wii_hw = (ea >> 24) == 0xCD;
+    if (wii_hw) { *off = a & 0x3FF; return B_HW; }
+    switch (a >> 12) {
+    case 0x0: *off = a & 0xFF; return B_CP;
+    case 0x1: *off = a & 0xFF; return B_PE;
+    case 0x2: *off = a & 0x3FF; return B_VI;
+    case 0x3: *off = a & 0xFF; return B_PI;
+    case 0x4: *off = a & 0xFF; return B_MI;
+    case 0x5: *off = a & 0x3FF; return B_DSP;
+    case 0x6:
+        if ((a & 0xFFF) < 0x400) { *off = a & 0x3FF; return B_DI; }
+        if ((a & 0xFFF) < 0x800) { *off = a & 0x3FF; return B_SI; }
+        if ((a & 0xFFF) < 0xC00) { *off = a & 0x3FF; return B_EXI; }
+        *off = a & 0x3FF; return B_AI;
+    default: *off = 0; return -1;
+    }
+}
+
+uint32_t pn_mmio_read(uint32_t ea, unsigned size) {
+    unsigned off;
+    int b = block_of(ea, &off);
+    if (b < 0) return 0;
+    /* registros que se calculan al leer */
+    switch (b) {
+    case B_PI:
+        if (off == 0x00) wr32(B_PI, 0x00, atomic_load(&pi_cause) | (1u << 16) /* botón reset suelto */);
+        if (off == 0x2C) wr32(B_PI, 0x2C, cfg.wii ? 0x20000000u : 0x246500B1u);
+        break;
+    case B_VI:
+        if (off == 0x2C) { /* línea actual */
+            uint64_t in = vi_period ? (cycles % vi_period) : 0;
+            wr16(B_VI, 0x2C, (uint16_t)(1 + in * 525 / (vi_period ? vi_period : 1)));
+        }
+        break;
+    case B_CP:
+        if (off == 0x00) wr16(B_CP, 0x00, 0x000C); /* FIFO vacío, GPU ociosa */
+        break;
+    case B_SI:
+        if (off >= 0x04 && off < 0x30 && ((off - 4) % 12) < 8) {
+            int ch = (int)(off - 4) / 12;
+            uint32_t hi, lo;
+            si_pad_words(ch, &hi, &lo);
+            wr32(B_SI, 0x04 + 12 * (unsigned)ch, hi);
+            wr32(B_SI, 0x08 + 12 * (unsigned)ch, lo);
+        }
+        if (off == 0x38) { /* SISR: datos nuevos en los puertos conectados */
+            uint32_t sr = 0;
+            for (int ch = 0; ch < 4; ch++) if (pads[ch].connected) sr |= 1u << (29 - 8 * ch);
+            wr32(B_SI, 0x38, sr);
+        }
+        break;
+    case B_DSP:
+        if (off == 0x04) { /* buzón DSP->CPU, parte alta: bit 15 = hay correo */
+            uint32_t m = dsp_mail_count ? dsp_mail_out[dsp_mail_head] : 0;
+            wr16(B_DSP, 0x04, (uint16_t)(m >> 16));
+            wr16(B_DSP, 0x06, (uint16_t)m);
+        }
+        if (off == 0x06 && dsp_mail_count) { dsp_mail_head = (dsp_mail_head + 1) & 15; dsp_mail_count--; }
+        if (off == 0x00) wr16(B_DSP, 0x00, rd16(B_DSP, 0x00) & 0x7FFF); /* el DSP siempre leyó lo nuestro */
+        break;
+    case B_AI:
+        if (off == 0x08) { /* contador de muestras */
+            unsigned rate = (rd32(B_AI, 0x00) & 0x02) ? 32000 : 48000;
+            wr32(B_AI, 0x08, (rd32(B_AI, 0x00) & 1) ? (uint32_t)(cycles * rate / (uint64_t)cfg.cpu_hz) : 0);
+        }
+        break;
+    default: break;
+    }
+    const uint8_t* p = regs[b] + off;
+    if (size == 1) return p[0];
+    if (size == 2) return (uint32_t)((p[0] << 8) | p[1]);
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+void pn_mmio_write(uint32_t ea, uint32_t v, unsigned size) {
+    unsigned off;
+    int b = block_of(ea, &off);
+    if (b < 0) return;
+    uint32_t aligned = off & ~3u;
+    uint32_t before = rd32(b, aligned);
+    for (unsigned i = 0; i < size; i++) regs[b][off + i] = (uint8_t)(v >> (8 * (size - 1 - i)));
+    uint32_t now = rd32(b, aligned);
+
+    switch (b) {
+    case B_PI:
+        if (aligned == 0x00) { /* escribir 1 borra RSW/ERROR */
+            hw_lower(v & (PI_INT_RSW | PI_INT_ERROR));
+            wr32(B_PI, 0x00, before);
+        }
+        break;
+    case B_VI:
+        if (aligned >= 0x30 && aligned <= 0x3C && !(now & 0x80000000u)) {
+            uint32_t any = 0;
+            for (unsigned d = 0x30; d <= 0x3C; d += 4) any |= rd32(B_VI, d) & 0x80000000u;
+            if (!any) hw_lower(PI_INT_VI);
+        }
+        break;
+    case B_PE:
+        if (aligned == 0x08) { /* 0x0A: PE_INTSR, escribir 1 borra */
+            uint16_t sr = rd16(B_PE, 0x0A), old = (uint16_t)before;
+            uint16_t keep = (uint16_t)((old & 0xC) & ~(sr & 0xC));
+            wr16(B_PE, 0x0A, (uint16_t)((sr & 0x3) | keep));
+            if (sr & 0x4) hw_lower(PI_INT_PE_TOKEN);
+            if (sr & 0x8) hw_lower(PI_INT_PE_FINISH);
+        }
+        break;
+    case B_SI:
+        if (aligned == 0x34) {
+            uint32_t csr = now;
+            if (csr & 0x80000000u) { csr &= ~0x80000000u; hw_lower(PI_INT_SI); }
+            wr32(B_SI, 0x34, csr);
+            if (csr & 1u) si_transfer();
+        }
+        break;
+    case B_DI:
+        if (aligned == 0x00) {
+            /* DISR: los bits de interrupción (0x54) se borran escribiendo 1;
+             * las máscaras (0x2A) se guardan tal cual */
+            uint32_t sr = (before & 0x54u & ~now) | (now & 0x2Au);
+            wr32(B_DI, 0x00, sr);
+            if (!(sr & 0x54u)) hw_lower(PI_INT_DI);
+        }
+        if (aligned == 0x1C && (now & 1u)) di_command();
+        break;
+    case B_DSP:
+        if (aligned == 0x08) { /* DSPCR en 0x0A */
+            uint16_t cr = rd16(B_DSP, 0x0A), old = (uint16_t)before;
+            /* bits de interrupción: escribir 1 borra */
+            uint16_t ints = (uint16_t)(old & 0xA8 & ~(cr & 0xA8));
+            cr = (uint16_t)((cr & ~0xA8) | ints);
+            if (cr & 1) { /* reset: el ROM del DSP saluda al salir del reset */
+                cr &= (uint16_t)~1;
+                dsp_mail_count = 0;
+                dsp_send(0x8071FEEDu);
+            }
+            wr16(B_DSP, 0x0A, cr);
+            if (!(cr & 0xA8)) hw_lower(PI_INT_DSP);
+        }
+        if (aligned == 0x34 && (rd16(B_DSP, 0x36) & 0x8000u) && !next_ai) ai_dma_start();
+        break;
+    case B_EXI:
+        if ((aligned % 0x14) == 0x0C && (now & 1u)) { /* transferencia: sin dispositivos, lista ya */
+            wr32(B_EXI, aligned, now & ~1u);
+            uint32_t csr = rd32(B_EXI, aligned - 0x0C) | 0x8; /* TCINT */
+            wr32(B_EXI, aligned - 0x0C, csr);
+            if (csr & 0x4) hw_raise(PI_INT_EXI);
+        }
+        break;
+    default: break;
+    }
+}
+
+/* ---- gather pipe: puntero de escritura virtual del FIFO de PI ------------------------- */
+void hw_fifo_advance(size_t bytes) {
+    uint32_t base = rd32(B_PI, 0x0C), end = rd32(B_PI, 0x10), wp = rd32(B_PI, 0x14) & 0x03FFFFFFu;
+    if (end <= base) return;
+    wp += (uint32_t)bytes;
+    while (wp >= end) wp = base + (wp - end);
+    wr32(B_PI, 0x14, wp);
+}
+
+void hw_init(const PnHwConfig* c, CPUState* ctx) {
+    cfg = *c;
+    if (cfg.cpu_hz <= 0) cfg.cpu_hz = cfg.wii ? 729000000.0 : 486000000.0;
+    cpu = ctx;
+    memset(regs, 0, sizeof regs);
+    cycles = 0;
+    vi_period = (uint64_t)(cfg.cpu_hz / (cfg.pal ? 50.0 : 59.94));
+    next_vi = vi_period;
+    next_ai = 0;
+    dec_value = 0x7FFFFFFF;
+    dec_set_at = 0;
+    atomic_store(&pi_cause, 0);
+    wr32(B_DI, 0x04, 0); /* tapa cerrada */
+    ctx->spr_read = spr_read;
+    ctx->spr_write = spr_write;
+    pads[0].connected = 1;
+    pads[0].sx = pads[0].sy = pads[0].cx = pads[0].cy = 128;
+}

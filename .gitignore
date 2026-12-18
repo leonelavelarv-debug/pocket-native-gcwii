@@ -1,0 +1,12 @@
+build/
+build-*/
+work/
+out/
+third_party/DolRecomp/
+*.iso
+*.gcm
+*.rvz
+*.wbfs
+*.dol
+*.rel
+titles/*/misses.txt

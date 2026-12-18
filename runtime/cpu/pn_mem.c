@@ -1,0 +1,197 @@
+/* pn_mem.c — reserva de la memoria del invitado (1 GiB físico), páginas de
+ * ceros bajo demanda, gather pipe y tablas de cuantización.
+ *
+ * Pocket Native GC/Wii — GPL-3.0-or-later.
+ * El manejo de fallos sigue la idea de engine/core/src/memory/fastmem.rs
+ * de Pocket Native/Zakuro (MIT, fearkov).
+ */
+#define _GNU_SOURCE
+#include "pn_cpu.h"
+
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+
+PnMemInfo pn_mem;
+#ifdef PN_DYNAMIC_BASE
+uint8_t* pn_base;
+#endif
+
+static uint8_t* reservation;
+static struct sigaction previous_segv, previous_bus;
+static long page_size;
+
+/* ---- tablas de cuantización ------------------------------------------- */
+#define Q(n) (float)(1.0 / (double)(1ull << (n)))
+#define P(n) (float)(double)(1ull << (n))
+/* índice = 6 bits crudos del GQR: 0..31 positivos, 32..63 son -32..-1 */
+const f32 pn_dequant[64] = {
+    1.f, Q(1), Q(2), Q(3), Q(4), Q(5), Q(6), Q(7), Q(8), Q(9), Q(10), Q(11), Q(12), Q(13), Q(14), Q(15),
+    Q(16), Q(17), Q(18), Q(19), Q(20), Q(21), Q(22), Q(23), Q(24), Q(25), Q(26), Q(27), Q(28), Q(29), Q(30), Q(31),
+    P(32), P(31), P(30), P(29), P(28), P(27), P(26), P(25), P(24), P(23), P(22), P(21), P(20), P(19), P(18), P(17),
+    P(16), P(15), P(14), P(13), P(12), P(11), P(10), P(9), P(8), P(7), P(6), P(5), P(4), P(3), P(2), P(1)};
+const f32 pn_quant[64] = {
+    1.f, P(1), P(2), P(3), P(4), P(5), P(6), P(7), P(8), P(9), P(10), P(11), P(12), P(13), P(14), P(15),
+    P(16), P(17), P(18), P(19), P(20), P(21), P(22), P(23), P(24), P(25), P(26), P(27), P(28), P(29), P(30), P(31),
+    Q(32), Q(31), Q(30), Q(29), Q(28), Q(27), Q(26), Q(25), Q(24), Q(23), Q(22), Q(21), Q(20), Q(19), Q(18), Q(17),
+    Q(16), Q(15), Q(14), Q(13), Q(12), Q(11), Q(10), Q(9), Q(8), Q(7), Q(6), Q(5), Q(4), Q(3), Q(2), Q(1)};
+#undef Q
+#undef P
+
+/* ---- fallos: página de ceros donde el juego toque memoria sin mapear --- */
+static void on_fault(int sig, siginfo_t* info, void* uctx) {
+    uint8_t* addr = (uint8_t*)info->si_addr;
+    if (reservation && addr >= reservation && addr < reservation + PN_SPAN) {
+        uintptr_t page = (uintptr_t)addr & ~(uintptr_t)(page_size - 1);
+        void* got = mmap((void*)page, (size_t)page_size, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (got != MAP_FAILED) {
+            __atomic_add_fetch(&pn_mem.zero_page_faults, 1, __ATOMIC_RELAXED);
+            return; /* se repite la instrucción, ahora con memoria */
+        }
+    }
+    /* no es nuestro: al manejador anterior, o morir con la señal */
+    struct sigaction* prev = sig == SIGBUS ? &previous_bus : &previous_segv;
+    if (prev->sa_flags & SA_SIGINFO) {
+        prev->sa_sigaction(sig, info, uctx);
+    } else if (prev->sa_handler != SIG_IGN && prev->sa_handler != SIG_DFL) {
+        prev->sa_handler(sig);
+    } else {
+        signal(sig, SIG_DFL);
+        raise(sig);
+    }
+}
+
+static int map_rw(uint32_t phys, size_t size) {
+    void* want = PN_BASE + phys;
+    void* got = mmap(want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    return got == want ? 0 : -1;
+}
+
+int pn_mem_init(PnConsole console) {
+    page_size = sysconf(_SC_PAGESIZE);
+    pn_mem.console = console;
+
+#ifdef PN_DYNAMIC_BASE
+    reservation = mmap(NULL, PN_SPAN, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (reservation == MAP_FAILED) return -1;
+    pn_base = reservation;
+#else
+    reservation = mmap(PN_BASE, PN_SPAN, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (reservation == MAP_FAILED || reservation != PN_BASE) {
+        fprintf(stderr, "pn_mem: no se pudo reservar 1 GiB en %p (%s). "
+                        "Compila con -DPN_DYNAMIC_BASE=1.\n",
+                (void*)PN_BASE, reservation == MAP_FAILED ? strerror(errno) : "ocupado");
+        if (reservation != MAP_FAILED) munmap(reservation, PN_SPAN);
+        reservation = NULL;
+        return -1;
+    }
+#endif
+
+    if (map_rw(0x00000000u, PN_MEM1_SIZE)) return -1;
+    pn_mem.mem1 = PN_BASE;
+    if (console == PN_CONSOLE_WII) {
+        if (map_rw(0x10000000u, PN_MEM2_SIZE)) return -1;
+        pn_mem.mem2 = PN_BASE + 0x10000000u;
+    }
+    if (map_rw(PN_L2C_BASE, PN_L2C_SIZE)) return -1;
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = on_fault;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &previous_segv);
+    sigaction(SIGBUS, &sa, &previous_bus);
+    return 0;
+}
+
+void pn_mem_shutdown(void) {
+    if (reservation) munmap(reservation, PN_SPAN);
+    reservation = NULL;
+    pn_mem.mem1 = pn_mem.mem2 = NULL;
+    sigaction(SIGSEGV, &previous_segv, NULL);
+    sigaction(SIGBUS, &previous_bus, NULL);
+}
+
+/* ---- reserva lwarx/stwcx ---------------------------------------------- */
+void pn_reservation_store(CPUState* c, u32 ea) {
+    /* el Gekko reserva un bloque de caché de 32 bytes; las vistas con y sin
+     * caché y la física son la misma memoria */
+    if (((c->reserve_addr ^ ea) & (PN_CANON_MASK & ~31u)) == 0) c->reserve_valid = false;
+}
+
+/* ---- gather pipe por defecto -------------------------------------------
+ * El GX real (runtime/gx) reemplaza pn_gp_flush con el suyo vía
+ * pn_gp_set_sink(); este solo evita que un test se salga del búfer. */
+#define PN_GP_BYTES (64u * 1024u)
+static uint8_t gp_storage[PN_GP_BYTES + 64u];
+PnGatherPipe pn_gp = {gp_storage, gp_storage + PN_GP_BYTES, gp_storage};
+static void (*gp_sink)(const uint8_t*, size_t);
+
+void pn_gp_set_sink(void (*sink)(const uint8_t*, size_t)) { gp_sink = sink; }
+
+void pn_gp_flush(void) {
+    size_t n = (size_t)(pn_gp.wp - pn_gp.start);
+    if (n && gp_sink) gp_sink(pn_gp.start, n);
+    pn_gp.wp = pn_gp.start;
+}
+
+/* ---- MMIO débil: runtime/hw lo reemplaza ------------------------------- */
+__attribute__((weak)) uint32_t pn_mmio_read(uint32_t ea, unsigned size) {
+    (void)size;
+    fprintf(stderr, "pn_mmio: lectura sin dueño en %08X\n", ea);
+    return 0;
+}
+__attribute__((weak)) void pn_mmio_write(uint32_t ea, uint32_t value, unsigned size) {
+    fprintf(stderr, "pn_mmio: escritura sin dueño en %08X = %08X (%u)\n", ea, value, size);
+}
+
+/* ---- callbacks de cpu.c de DolRecomp ---------------------------------- */
+static u64 ext_read(CPUState* cpu, u32 ea, u8 size) {
+    (void)cpu;
+    if (PN_IS_MMIO(ea)) return pn_mmio_read(ea, size);
+    u64 v = 0;
+    for (unsigned i = 0; i < size; i++) v = (v << 8) | pn_host(ea)[i];
+    return v;
+}
+static void ext_write(CPUState* cpu, u32 ea, u64 value, u8 size) {
+    if (PN_IS_MMIO(ea)) {
+        if (size == 8) {
+            pn_w32(cpu, ea, (u32)(value >> 32));
+            pn_w32(cpu, ea + 4, (u32)value);
+        } else if (ea == PN_GATHER_PIPE) {
+            u32 v = (u32)value;
+            pn_gp_put(size == 1 ? v : size == 2 ? __builtin_bswap16((u16)v) : __builtin_bswap32(v), size);
+        } else {
+            pn_mmio_write(ea, (u32)value, size);
+        }
+        return;
+    }
+    for (unsigned i = 0; i < size; i++) pn_host(ea)[i] = (u8)(value >> (8u * (size - 1u - i)));
+}
+
+/* Prepara un CPUState de DolRecomp sobre nuestra memoria. No uses cpu_init
+ * ni cpu_free de DolRecomp: harían malloc/free de la RAM. */
+void pn_cpu_attach(CPUState* cpu) {
+    memset(cpu, 0, sizeof(*cpu));
+    /* cpu.c resuelve 0x80.../0xC0... como ram + desplazamiento: con la
+     * vista física es la misma memoria que usa el código en línea */
+    cpu->ram = PN_BASE;
+    cpu->ram_size = PN_MEM1_SIZE;
+    if (pn_mem.console == PN_CONSOLE_WII) {
+        cpu->mem2 = PN_BASE + 0x10000000u;
+        cpu->mem2_size = PN_MEM2_SIZE;
+    }
+    cpu->external_read = ext_read;
+    cpu->external_write = ext_write;
+    cpu->hid2 = PPC_HID2_PSE | PPC_HID2_LSQE; /* lo que deja el IPL/apploader */
+}

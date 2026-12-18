@@ -1,0 +1,127 @@
+# Pocket Native GC/Wii — GPL-3.0-or-later
+#
+#   Pruebas (cualquier Linux, sin SDL ni GPU):
+#     cmake -S . -B build -DPN_DOLRECOMP_DIR=third_party/DolRecomp && cmake --build build && ctest --test-dir build
+#
+#   Un juego (lo hace kit/build-game.sh dentro de Docker ARM64):
+#     cmake -S . -B build-<ID> -DPN_GAME_DIR=<salida de DolRecomp>/generated -DPN_TARGET=h700
+cmake_minimum_required(VERSION 3.16)
+project(pocket_native_gcwii C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_EXTENSIONS ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+set(PN_DOLRECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/DolRecomp" CACHE PATH "DolRecomp parcheado")
+set(PN_GAME_DIR "" CACHE PATH "Carpeta generated/ de DolRecomp para un juego")
+set(PN_TARGET "native" CACHE STRING "native | h700 (Cortex-A53 de la RG35XX H)")
+option(PN_FAST_FLOAT "Conversiones de float con fcvt (ver runtime/cpu/pn_float.h)" ON)
+option(PN_BUILD_TESTS "Pruebas" ON)
+
+if(NOT EXISTS "${PN_DOLRECOMP_DIR}/src/cpu/cpu.c")
+  message(FATAL_ERROR "No encuentro DolRecomp en ${PN_DOLRECOMP_DIR}. Ejecuta kit/fetch-deps.sh")
+endif()
+
+# ---- banderas -----------------------------------------------------------
+# -ffp-contract=off: sin fusionar multiplicación y suma (el Gekko redondea
+# cada una), como pide DolRecomp. -fno-strict-aliasing: el código generado
+# reinterpreta bits de registros.
+set(PN_FLAGS -ffp-contract=off -fno-strict-aliasing -fno-plt)
+if(PN_TARGET STREQUAL "h700")
+  list(APPEND PN_FLAGS -mcpu=cortex-a53 -mtune=cortex-a53)
+endif()
+add_compile_options(-Wall ${PN_FLAGS})
+
+# ---- núcleo (sin SDL ni GL) --------------------------------------------------
+add_library(pn_core STATIC
+  runtime/cpu/pn_mem.c
+  runtime/cpu/pn_run.c
+  runtime/gx/gx_fifo.c
+  runtime/gx/gx_vtx.c
+  runtime/gx/gx_tex.c
+  runtime/gx/gx_shader.c
+  runtime/hw/disc.c
+  runtime/hw/boot.c
+  ${PN_DOLRECOMP_DIR}/src/cpu/cpu.c)
+target_include_directories(pn_core PUBLIC runtime runtime/cpu runtime/gx runtime/hw ${PN_DOLRECOMP_DIR}/src)
+target_link_libraries(pn_core PUBLIC m)
+if(PN_FAST_FLOAT)
+  target_compile_definitions(pn_core PUBLIC PN_FAST_FLOAT=1)
+endif()
+
+# hw.c define pn_mmio_* y los eventos: va aparte para que las pruebas puedan
+# usar sus propios registros falsos
+add_library(pn_hw STATIC runtime/hw/hw.c)
+target_link_libraries(pn_hw PUBLIC pn_core)
+
+# ---- el juego ----------------------------------------------------------------------
+if(PN_GAME_DIR)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(SDL2 REQUIRED sdl2)
+  find_library(GLESV2 NAMES GLESv2 REQUIRED)
+  file(GLOB PN_CHUNKS "${PN_GAME_DIR}/chunks/*.c")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/glue.c"
+    "/* generado: une el código de DolRecomp con el runtime */\n"
+    "#include \"generated.h\"\n#include \"pn_run.h\"\n"
+    "PnFunction pn_game_find(u32 a) { return (PnFunction)dolrecomp_find_original(a); }\n")
+  add_library(pn_game OBJECT ${PN_CHUNKS} "${CMAKE_CURRENT_BINARY_DIR}/glue.c")
+  target_include_directories(pn_game PRIVATE ${PN_GAME_DIR} runtime/cpu ${PN_DOLRECOMP_DIR}/src)
+  target_compile_definitions(pn_game PRIVATE "DOLRECOMP_CPU_HEADER=\"pn_cpu.h\"")
+  if(PN_FAST_FLOAT)
+    target_compile_definitions(pn_game PRIVATE PN_FAST_FLOAT=1)
+  endif()
+  # el código generado es enorme y lineal: -O2 sin desenrollar rinde más en
+  # un núcleo en orden con 32 KiB de caché de instrucciones que -O3
+  target_compile_options(pn_game PRIVATE -O2 -fno-unroll-loops -Wno-unused -Wno-unused-label)
+
+  add_executable(pocket-native-gcw runtime/frontend/main.c runtime/gx/gx_gles.c $<TARGET_OBJECTS:pn_game>)
+  target_include_directories(pocket-native-gcw PRIVATE runtime ${SDL2_INCLUDE_DIRS})
+  target_link_libraries(pocket-native-gcw PRIVATE pn_hw ${SDL2_LIBRARIES} ${GLESV2} pthread)
+endif()
+
+# ---- pruebas -------------------------------------------------------------------------------
+if(PN_BUILD_TESTS)
+  enable_testing()
+  set(T ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+
+  add_executable(test_fastmem_psq tests/test_fastmem_psq.c)
+  target_link_libraries(test_fastmem_psq PRIVATE pn_core)
+  add_test(NAME fastmem_psq COMMAND test_fastmem_psq)
+
+  add_executable(test_cpu_generated tests/test_cpu_generated.c tests/fixture_pn.c)
+  target_compile_options(test_cpu_generated PRIVATE -Wno-unused)
+  target_link_libraries(test_cpu_generated PRIVATE pn_core)
+  add_test(NAME cpu_generated COMMAND test_cpu_generated)
+
+  add_executable(test_run tests/test_run.c)
+  target_include_directories(test_run PRIVATE tests)
+  target_compile_options(test_run PRIVATE -Wno-unused)
+  target_link_libraries(test_run PRIVATE pn_core)
+  add_test(NAME run COMMAND test_run)
+
+  add_executable(test_gx tests/test_gx.c)
+  target_link_libraries(test_gx PRIVATE pn_core)
+  add_test(NAME gx COMMAND test_gx)
+
+  add_executable(test_disc_boot tests/test_disc_boot.c)
+  target_link_libraries(test_disc_boot PRIVATE pn_core)
+  add_test(NAME disc_boot COMMAND test_disc_boot)
+
+  # comparativa contra la memoria de DolRecomp (no es prueba, se corre a mano)
+  add_executable(bench_cpu_dolrecomp tests/bench_cpu.c tests/fixture_generated.c ${PN_DOLRECOMP_DIR}/src/cpu/cpu.c)
+  target_include_directories(bench_cpu_dolrecomp PRIVATE ${PN_DOLRECOMP_DIR}/src)
+  target_compile_options(bench_cpu_dolrecomp PRIVATE -Wno-unused)
+  target_link_libraries(bench_cpu_dolrecomp PRIVATE m)
+  add_executable(bench_cpu_pn tests/bench_cpu.c tests/fixture_pn.c)
+  target_compile_definitions(bench_cpu_pn PRIVATE PN=1)
+  target_compile_options(bench_cpu_pn PRIVATE -Wno-unused)
+  target_link_libraries(bench_cpu_pn PRIVATE pn_core)
+
+  # validar los shaders generados con glslangValidator si está instalado
+  find_program(GLSLANG NAMES glslangValidator glslang)
+  if(GLSLANG)
+    add_test(NAME shaders_glsl_es COMMAND sh ${T}/validate_shaders.sh $<TARGET_FILE:test_gx> ${GLSLANG})
+  endif()
+endif()

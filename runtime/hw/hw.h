@@ -1,0 +1,66 @@
+/* hw.h — registros de hardware de GameCube (y la parte compartida de Wii),
+ * reloj de eventos y disco.
+ * Pocket Native GC/Wii — GPL-3.0-or-later. */
+#ifndef PN_HW_H
+#define PN_HW_H
+
+#include <stdint.h>
+#include "cpu/cpu.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Causas de interrupción de PI (registro 0xCC003000) */
+enum {
+    PI_INT_ERROR = 1u << 0, PI_INT_RSW = 1u << 1, PI_INT_DI = 1u << 2, PI_INT_SI = 1u << 3,
+    PI_INT_EXI = 1u << 4, PI_INT_AI = 1u << 5, PI_INT_DSP = 1u << 6, PI_INT_MI = 1u << 7,
+    PI_INT_VI = 1u << 8, PI_INT_PE_TOKEN = 1u << 9, PI_INT_PE_FINISH = 1u << 10,
+    PI_INT_CP = 1u << 11, PI_INT_DEBUG = 1u << 12, PI_INT_HSP = 1u << 13, PI_INT_WII_IPC = 1u << 14,
+};
+
+typedef struct PnPad {
+    uint16_t buttons; /* bits de SI de GameCube: ver hw_si_buttons */
+    uint8_t sx, sy, cx, cy, l, r;
+    int connected;
+} PnPad;
+
+enum {
+    PAD_LEFT = 0x0001, PAD_RIGHT = 0x0002, PAD_DOWN = 0x0004, PAD_UP = 0x0008, PAD_Z = 0x0010,
+    PAD_R = 0x0020, PAD_L = 0x0040, PAD_A = 0x0100, PAD_B = 0x0200, PAD_X = 0x0400, PAD_Y = 0x0800,
+    PAD_START = 0x1000,
+};
+
+typedef struct PnHwConfig {
+    int wii;
+    double cpu_hz;   /* 486 MHz GC, 729 MHz Wii */
+    int pal;         /* 50 Hz */
+    void (*vi_frame)(void); /* cada retrazo vertical: ritmo de 60 Hz */
+} PnHwConfig;
+
+void hw_init(const PnHwConfig* cfg, CPUState* cpu);
+void hw_set_pad(int port, const PnPad* pad);
+/* La GPU avisa (desde su hilo) que terminó un dibujo o llegó a un token. */
+void hw_pe_finish(void);
+void hw_pe_token(uint16_t token);
+void hw_raise(uint32_t pi_cause);
+void hw_lower(uint32_t pi_cause);
+
+/* ---- disco ---- */
+int disc_open(const char* path); /* ISO de GC, o carpeta extraída (sys/ + files/) */
+int disc_read(uint64_t offset, void* dst, uint32_t size);
+const char* disc_game_id(void);
+void disc_close(void);
+
+/* ---- arranque: DOL + FST + memoria baja, sin apploader ---- */
+typedef struct PnBootInfo {
+    uint32_t entry;
+    uint8_t* text;      /* secciones de código, contiguas, para alias */
+    uint32_t text_size, text_base;
+} PnBootInfo;
+int boot_game(CPUState* cpu, int wii, PnBootInfo* info);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

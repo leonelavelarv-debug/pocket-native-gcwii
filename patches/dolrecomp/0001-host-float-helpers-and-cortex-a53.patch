@@ -1,0 +1,109 @@
+diff --git a/src/app/cli.c b/src/app/cli.c
+index e3e0677..9b5a171 100644
+--- a/src/app/cli.c
++++ b/src/app/cli.c
+@@ -20,7 +20,7 @@ void print_usage(const char* argv0) {
+     fprintf(stderr, "  --runtime recompcore|moderngekko Select the generated module runtime\n");
+     fprintf(stderr, "  --game-id <id>                  Set the six-character native module game ID\n");
+     fprintf(stderr, "  --state-in-memory              Keep non-native guest state in CPUState\n");
+-    fprintf(stderr, "  --targets <set>                host, x86-64-v2, x86-64-v3, aarch64, aarch64-a57\n");
++    fprintf(stderr, "  --targets <set>                host, x86-64-v2, x86-64-v3, aarch64, aarch64-a57, aarch64-a53\n");
+     fprintf(stderr, "  --semantics exact|fast         PowerPC floating-point semantics (default: exact)\n");
+     fprintf(stderr, "  --instrumentation none|lockstep  Compile release or state-journal objects\n");
+     fprintf(stderr, "  --profile-generate <path>      Emit counters for a later profile run\n");
+@@ -151,7 +151,7 @@ static int valid_target_set(const char* text) {
+         const char* end = strchr(start, ',');
+         size_t length = end ? (size_t)(end - start) : strlen(start);
+         const char* names[] = {
+-            "host", "x86-64-v2", "x86-64-v3", "aarch64", "aarch64-a57",
++            "host", "x86-64-v2", "x86-64-v3", "aarch64", "aarch64-a57", "aarch64-a53",
+         };
+         int found = 0;
+         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+diff --git a/src/backend/emitter.c b/src/backend/emitter.c
+index 45c3286..3043b69 100644
+--- a/src/backend/emitter.c
++++ b/src/backend/emitter.c
+@@ -526,6 +526,9 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "}\n"
+         "\n"
+         // Preserve the PPC bit-level single conversion, including denormals.
++        // A host may supply its own (faster) helpers by defining
++        // DOLRECOMP_HOST_FLOAT_HELPERS in the CPU header it selects.
++        "#ifndef DOLRECOMP_HOST_FLOAT_HELPERS\n"
+         "static inline f64 dolrecomp_f32_from_bits(u32 bits) {\n"
+         "    u64 x = bits;\n"
+         "    u64 exp = (x >> 23) & 0xFFu;\n"
+@@ -574,6 +577,8 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "                 ((bits >> 29) & 0x3FFFFFFFu));\n"
+         "}\n"
+         "\n"
++        "#endif /* DOLRECOMP_HOST_FLOAT_HELPERS */\n"
++        "\n"
+         "static inline f64 dolrecomp_f64_from_bits(u64 bits) {\n"
+         "    f64 value;\n"
+         "    memcpy(&value, &bits, sizeof(value));\n"
+@@ -586,6 +591,7 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "    return bits;\n"
+         "}\n"
+         "\n"
++        "#ifndef DOLRECOMP_HOST_FLOAT_HELPERS\n"
+         "static inline f64 dolrecomp_ps_from_bits(u32 bits) {\n"
+         "    return dolrecomp_f32_from_bits(bits);\n"
+         "}\n"
+@@ -593,6 +599,7 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "static inline u32 dolrecomp_ps_to_bits(f64 value) {\n"
+         "    return dolrecomp_f32_to_bits(value);\n"
+         "}\n"
++        "#endif /* DOLRECOMP_HOST_FLOAT_HELPERS */\n"
+         "\n"
+         ,
+         emit_cpu_label(cpu),
+diff --git a/src/backend/llvm/llvm_backend.h b/src/backend/llvm/llvm_backend.h
+index 87e81b7..decbd22 100644
+--- a/src/backend/llvm/llvm_backend.h
++++ b/src/backend/llvm/llvm_backend.h
+@@ -64,6 +64,7 @@ typedef enum {
+   DOLLLVM_TARGET_X86_64_V3,
+   DOLLLVM_TARGET_AARCH64_GENERIC,
+   DOLLLVM_TARGET_AARCH64_A57,
++  DOLLLVM_TARGET_AARCH64_A53,
+ } DolLLVMTargetProfile;
+ 
+ typedef enum {
+diff --git a/src/backend/llvm/target.cpp b/src/backend/llvm/target.cpp
+index 401626e..824182c 100644
+--- a/src/backend/llvm/target.cpp
++++ b/src/backend/llvm/target.cpp
+@@ -25,7 +25,7 @@ struct ProfileDefinition {
+   bool aarch64;
+ };
+ 
+-static constexpr std::array<ProfileDefinition, 5> definitions{{
++static constexpr std::array<ProfileDefinition, 6> definitions{{
+     {DOLLLVM_TARGET_HOST, "host", "host", nullptr, "generic", "", false},
+     {DOLLLVM_TARGET_X86_64_V2, "x86-64-v2", "x86_64_v2",
+      "x86_64-unknown-linux-gnu", "x86-64-v2", "", false},
+@@ -35,6 +35,10 @@ static constexpr std::array<ProfileDefinition, 5> definitions{{
+      "aarch64-unknown-linux-gnu", "generic", "+v8a", true},
+     {DOLLLVM_TARGET_AARCH64_A57, "aarch64-a57", "aarch64_a57",
+      "aarch64-unknown-linux-gnu", "cortex-a57", "+v8a,+crc", true},
++    // In-order little cores (Allwinner H700/H616, RK3326, RK3566): the A53
++    // scheduling model matters far more there than on out-of-order cores.
++    {DOLLLVM_TARGET_AARCH64_A53, "aarch64-a53", "aarch64_a53",
++     "aarch64-unknown-linux-gnu", "cortex-a53", "+v8a", true},
+ }};
+ 
+ static const ProfileDefinition *definition(DolLLVMTargetProfile id) {
+diff --git a/src/backend/variant_output.c b/src/backend/variant_output.c
+index 55c2ba3..f41c3e2 100644
+--- a/src/backend/variant_output.c
++++ b/src/backend/variant_output.c
+@@ -7,6 +7,7 @@ static const char* feature_expression(DolLLVMTargetProfile profile) {
+     case DOLLLVM_TARGET_X86_64_V3:
+         return "DOLRECOMP_FEATURE_X86_V3";
+     case DOLLLVM_TARGET_AARCH64_GENERIC:
++    case DOLLLVM_TARGET_AARCH64_A53:
+         return "DOLRECOMP_FEATURE_ARMV8";
+     case DOLLLVM_TARGET_AARCH64_A57:
+         return "DOLRECOMP_FEATURE_CORTEX_A57";

@@ -1,0 +1,18 @@
+{
+  "version": 4,
+  "name": "pocketnative-gcw.zip",
+  "items": ["pocketnative-gcw"],
+  "items_opt": [],
+  "attr": {
+    "title": "Pocket Native GC/Wii",
+    "porter": ["Señor Cactus"],
+    "desc": "Juegos de GameCube y Wii recompilados a ARM64 (DolRecomp) con GPU en OpenGL ES 3. No es un emulador. Necesitas tu propio disco.",
+    "inst": "Compila tu juego en la PC con kit/build-game.sh, copia out/ports a la tarjeta y tu disco a ports/pocketnative-gcw/games/<ID>/.",
+    "genres": ["action"],
+    "image": null,
+    "rtr": false,
+    "exp": true,
+    "runtime": null,
+    "reqs": ["aarch64"]
+  }
+}

@@ -1,0 +1,64 @@
+# Pocket Native GC/Wii
+
+Juegos de GameCube y Wii **recompilados a ARM64** para la Anbernic
+RG35XX H con Knulli (y otras H700/RK3566 con PortMaster). No es un emulador:
+el código PowerPC del juego se traduce una sola vez en tu PC con
+[DolRecomp](https://github.com/ExpansionPak/DolRecomp) y en la consola corre
+como un programa nativo, con un runtime pequeño hecho para Cortex-A53 y
+Mali-G31.
+
+La idea es la de [Pocket Native](https://github.com/whovian64/pocket-native)
+para 3DS: todo lo pesado en la PC, solo lo indispensable en la consola.
+
+> No trae código, datos ni shaders de Nintendo. Necesitas tu propio disco.
+
+## Estado (0.1.0)
+
+Base completa y probada en la PC; **todavía sin juego comercial arrancado**.
+Ver [docs/ROADMAP.md](docs/ROADMAP.md).
+
+| Parte | Estado |
+|---|---|
+| CPU: memoria plana, psq/float en línea, despacho con caché | ✅ probado contra DolRecomp |
+| Hardware de GameCube (PI, VI, PE, SI, DI, AI, DSP, EXI) | ✅ fase 1 |
+| GPU: FIFO, vértices, texturas, TEV→GLSL ES, GLES 3.0 | ✅ fase 1 (sin TEV indirecto ni mipmaps) |
+| Disco: ISO de GC, carpeta extraída de GC/Wii | ✅ |
+| Audio (AX) | ⏳ fase 3 |
+| Wii (IOS, Wiimote) | ⏳ fase 4 |
+
+## Por qué es rápido en la H700
+
+- Cada `lwz` del juego es un `ldr` + `rev` en línea (DolRecomp llama a una
+  función por acceso): **2.4× más rápido** en su propio bucle de prueba.
+- Una sola vista física de la RAM: sin los errores de alias de los espejos.
+- Shaders especializados por configuración de TEV, en fp16 (`mediump`).
+- Dibujos agrupados en lotes, buffers sin sincronización, texturas de 16 bits.
+- CPU y GPU en hilos separados; la GPU nunca espera al CPU ni al revés
+  salvo cuando el juego lo pide (PE finish/token).
+- `power.sh` sube el reloj mínimo de la GPU (Knulli la deja en 240 MHz).
+
+## Uso rápido
+
+En WSL (Ubuntu) con Docker Desktop:
+
+```bash
+kit/fetch-deps.sh                                   # DolRecomp + parche
+kit/build-game.sh "/mnt/c/juegos/MiJuego.iso"       # GameCube
+kit/build-game.sh /mnt/c/juegos/SOUP01 --wii        # Wii (carpeta extraída)
+```
+
+Copia `out/ports/*` a la carpeta `ports` de la tarjeta y tu disco a
+`ports/pocketnative-gcw/games/<ID>/`. Detalles en
+[docs/COMPILAR.md](docs/COMPILAR.md).
+
+## Documentos
+
+- [docs/ANALISIS.md](docs/ANALISIS.md): qué se tomó de cada repositorio y por qué
+- [docs/ARQUITECTURA.md](docs/ARQUITECTURA.md): cómo funciona
+- [docs/ROADMAP.md](docs/ROADMAP.md): qué falta
+- [docs/COMPILAR.md](docs/COMPILAR.md): compilar, probar y subir
+
+## Licencia
+
+GPL-3.0-or-later (por DolRecomp). Partes adaptadas de Pocket Native (MIT):
+ver [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

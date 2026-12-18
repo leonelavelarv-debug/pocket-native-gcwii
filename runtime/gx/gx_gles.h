@@ -1,0 +1,36 @@
+/* gx_gles.h — backend OpenGL ES 3.0 de GX para la Mali-G31.
+ * Pocket Native GC/Wii — GPL-3.0-or-later. */
+#ifndef PN_GX_GLES_H
+#define PN_GX_GLES_H
+
+#include "gx.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct PnGlesConfig {
+    int screen_w, screen_h; /* panel: 640x480 en la RG35XX H */
+    float efb_scale;        /* 1.0 = 640x528 nativo; 0.5 para juegos pesados */
+    int texture_cache_mb;   /* tope de la caché de texturas (por defecto 96) */
+    int efb_copy_to_ram;    /* 1 si el juego lee copias del EFB con la CPU */
+    const char* shader_cache_dir; /* binarios de programas y lista de precarga */
+    void (*present)(void);  /* el frontend hace el swap */
+} PnGlesConfig;
+
+int gx_gles_init(const PnGlesConfig* cfg);
+const GxBackend* gx_gles_backend(void);
+void gx_gles_shutdown(void);
+/* Compila los programas de la lista de precarga (pantalla de carga). */
+int gx_gles_precache(void (*progress)(int done, int total));
+
+typedef struct PnGpuStats {
+    unsigned draws, batches, programs_compiled, texture_uploads, efb_copies, frames;
+    size_t texture_bytes;
+} PnGpuStats;
+extern PnGpuStats pn_gpu_stats;
+
+#ifdef __cplusplus
+}
+#endif
+#endif

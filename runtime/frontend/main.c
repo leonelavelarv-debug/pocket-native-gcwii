@@ -1,0 +1,286 @@
+/* main.c — el programa que corre en la consola: ventana, hilos, controles.
+ *
+ * Pocket Native GC/Wii — GPL-3.0-or-later.
+ *
+ * Hilos (la H700 tiene 4 Cortex-A53):
+ *   - hilo del CPU: el código recompilado del juego (pn_run);
+ *   - hilo principal: GPU (gx_fifo + GLES) y eventos de SDL;
+ *   - audio: el de SDL.
+ * Entre CPU y GPU hay un anillo de bytes: el gather pipe lo llena y la GPU
+ * lo vacía. Si la GPU se atrasa, el anillo se llena y el CPU espera: así
+ * el juego nunca adelanta más de lo que la GPU puede dibujar.
+ *
+ * Uso: pocket-native-gcw <carpeta del juego | juego.iso> [--scale 0.5]
+ *      [--wii] [--data carpeta] [--fps]
+ */
+#define _GNU_SOURCE
+#include <SDL.h>
+#include <GLES3/gl3.h>
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "cpu/pn_cpu.h"
+#include "cpu/pn_run.h"
+#include "gx/gx.h"
+#include "gx/gx_gles.h"
+#include "hw/hw.h"
+
+/* el juego recompilado (kit/ genera glue.c) */
+PnFunction pn_game_find(u32 address);
+void pn_gp_set_sink(void (*sink)(const uint8_t*, size_t));
+void hw_fifo_advance(size_t bytes);
+void hw_set_audio_sink(void (*sink)(const int16_t*, unsigned, unsigned));
+
+static volatile int quit;
+static SDL_Window* window;
+static SDL_GameController* pad;
+static SDL_AudioDeviceID audio;
+static int show_fps;
+
+/* ---- anillo CPU -> GPU ---------------------------------------------------- */
+#define RING (16u << 20)
+static uint8_t* ring;
+static _Atomic size_t ring_w, ring_r; /* contadores que solo crecen */
+static SDL_mutex* ring_lock;
+static SDL_cond* ring_cond;
+
+static void gp_sink(const uint8_t* p, size_t n) {
+    hw_fifo_advance(n);
+    while (n) {
+        size_t w = atomic_load_explicit(&ring_w, memory_order_relaxed);
+        size_t free_bytes = RING - (w - atomic_load_explicit(&ring_r, memory_order_acquire));
+        if (!free_bytes) { /* GPU atrasada: esperar */
+            SDL_LockMutex(ring_lock);
+            SDL_CondWaitTimeout(ring_cond, ring_lock, 2);
+            SDL_UnlockMutex(ring_lock);
+            if (quit) return;
+            continue;
+        }
+        size_t chunk = n < free_bytes ? n : free_bytes;
+        size_t at = w % RING, first = RING - at < chunk ? RING - at : chunk;
+        memcpy(ring + at, p, first);
+        memcpy(ring, p + first, chunk - first);
+        atomic_store_explicit(&ring_w, w + chunk, memory_order_release);
+        p += chunk;
+        n -= chunk;
+        SDL_CondSignal(ring_cond);
+    }
+}
+
+/* ---- puente GX -> hardware (avisos de la GPU) --------------------------------- */
+static const GxBackend* gles;
+static void sync_point(void) {
+    gles->sync_point();
+    if (gx.draw_done) { gx.draw_done = 0; hw_pe_finish(); }
+    if (gx.token_hit) { gx.token_hit = 0; hw_pe_token((uint16_t)gx.pe_token); }
+}
+static GxBackend bridge;
+
+const uint8_t* gx_guest_ptr(uint32_t a) {
+    a &= 0x3FFFFFFFu;
+    if (a < PN_MEM1_SIZE || (a >= 0x10000000u && a < 0x10000000u + PN_MEM2_SIZE)) return pn_host(a);
+    return NULL;
+}
+
+/* ---- ritmo y audio --------------------------------------------------------------- */
+static uint64_t now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+static uint64_t next_frame_ns;
+static double frame_ns = 1e9 / 59.94;
+static void vi_frame(void) {
+    /* el CPU invitado no debe ir más rápido que la consola real */
+    uint64_t now = now_ns();
+    if (!next_frame_ns || now > next_frame_ns + 100000000ull) next_frame_ns = now;
+    next_frame_ns += (uint64_t)frame_ns;
+    if (next_frame_ns > now) {
+        struct timespec ts = {0, (long)(next_frame_ns - now)};
+        nanosleep(&ts, NULL);
+    }
+    /* la GPU solo presenta en copias a XFB; avisar que hay cuadro nuevo */
+    SDL_CondSignal(ring_cond);
+}
+
+static void audio_sink(const int16_t* be, unsigned frames, unsigned rate) {
+    (void)rate;
+    if (!audio) return;
+    static int16_t buf[2 * 8192];
+    if (frames > 8192) frames = 8192;
+    for (unsigned i = 0; i < 2 * frames; i++) {
+        uint16_t v = (uint16_t)be[i];
+        buf[i] = (int16_t)((v >> 8) | (v << 8));
+    }
+    if (SDL_GetQueuedAudioSize(audio) < 32000u * 4u / 5u) /* menos de 200 ms en cola */
+        SDL_QueueAudio(audio, buf, frames * 4);
+}
+
+/* ---- controles de la RG35XX H --------------------------------------------------- */
+/* Por etiqueta, no por posición: A (derecha) = A de GC, B (abajo) = B,
+ * X (arriba) = X, Y (izquierda) = Y. L2/R2 = gatillos L/R, R1 = Z.
+ * Stick izquierdo = stick, derecho = stick C. Select+Start = salir. */
+static uint8_t axis8(Sint16 v) { int x = 128 + v / 256; return (uint8_t)(x < 0 ? 0 : x > 255 ? 255 : x); }
+static void poll_pad(void) {
+    if (!pad) return;
+    PnPad p = {0};
+    p.connected = 1;
+#define B(btn) SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_##btn)
+    if (B(B)) p.buttons |= PAD_A;      /* SDL B = botón derecho = "A" impresa */
+    if (B(A)) p.buttons |= PAD_B;      /* SDL A = botón de abajo = "B" impresa */
+    if (B(Y)) p.buttons |= PAD_X;
+    if (B(X)) p.buttons |= PAD_Y;
+    if (B(START)) p.buttons |= PAD_START;
+    if (B(RIGHTSHOULDER)) p.buttons |= PAD_Z;
+    if (B(DPAD_UP)) p.buttons |= PAD_UP;
+    if (B(DPAD_DOWN)) p.buttons |= PAD_DOWN;
+    if (B(DPAD_LEFT)) p.buttons |= PAD_LEFT;
+    if (B(DPAD_RIGHT)) p.buttons |= PAD_RIGHT;
+    if (B(BACK) && B(START)) quit = 1;
+#undef B
+    p.sx = axis8(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX));
+    p.sy = (uint8_t)(255 - axis8(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY)));
+    p.cx = axis8(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX));
+    p.cy = (uint8_t)(255 - axis8(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY)));
+    Sint16 lt = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+    Sint16 rt = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+    p.l = (uint8_t)(lt > 0 ? lt / 128 : 0);
+    p.r = (uint8_t)(rt > 0 ? rt / 128 : 0);
+    if (p.l > 200) p.buttons |= PAD_L;
+    if (p.r > 200) p.buttons |= PAD_R;
+    hw_set_pad(0, &p);
+}
+
+/* ---- hilo del CPU ------------------------------------------------------------------ */
+static CPUState cpu;
+static PnGame game;
+static int cpu_thread(void* arg) {
+    (void)arg;
+    PnRunResult r = pn_run(&cpu, &game, &quit);
+    if (r == PN_RUN_MISS) fprintf(stderr, "el juego llegó a código sin recompilar; ver misses.txt\n");
+    quit = 1;
+    SDL_CondSignal(ring_cond);
+    return 0;
+}
+
+static void present(void) {
+    SDL_GL_SwapWindow(window);
+    if (show_fps) {
+        static uint64_t t0; static unsigned frames;
+        frames++;
+        uint64_t t = now_ns();
+        if (!t0) t0 = t;
+        if (t - t0 >= 1000000000ull) {
+            fprintf(stderr, "fps %u | dibujos %u lotes %u | shaders %u | texturas %zu KiB | despachos %llu\n", frames,
+                    pn_gpu_stats.draws, pn_gpu_stats.batches, pn_gpu_stats.programs_compiled,
+                    pn_gpu_stats.texture_bytes >> 10, (unsigned long long)pn_run_stats.dispatches);
+            frames = 0; t0 = t;
+            pn_gpu_stats.draws = pn_gpu_stats.batches = 0;
+        }
+    }
+}
+
+int main(int argc, char** argv) {
+    const char* game_path = NULL;
+    const char* data = getenv("PN_DATA");
+    float scale = 1.0f;
+    int wii = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--scale") && i + 1 < argc) scale = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--wii")) wii = 1;
+        else if (!strcmp(argv[i], "--fps")) show_fps = 1;
+        else if (!strcmp(argv[i], "--data") && i + 1 < argc) data = argv[++i];
+        else game_path = argv[i];
+    }
+    if (!game_path) {
+        fprintf(stderr, "uso: %s <carpeta del juego | juego.iso> [--scale 0.5] [--wii] [--fps] [--data dir]\n", argv[0]);
+        return 1;
+    }
+    if (getenv("PN_SCALE")) scale = (float)atof(getenv("PN_SCALE"));
+
+    if (disc_open(game_path)) { fprintf(stderr, "no se pudo abrir %s\n", game_path); return 1; }
+    if (pn_mem_init(wii ? PN_CONSOLE_WII : PN_CONSOLE_GAMECUBE)) return 1;
+    pn_cpu_attach(&cpu);
+    PnBootInfo info;
+    if (boot_game(&cpu, wii, &info)) { fprintf(stderr, "no se pudo arrancar el DOL\n"); return 1; }
+    game.find = pn_game_find;
+    game.entry_point = info.entry;
+    game.text = info.text;
+    game.text_size = info.text_size;
+    game.text_base = info.text_base;
+    char path[1024];
+    if (data) { snprintf(path, sizeof path, "%s/misses.txt", data); pn_run_set_miss_log(path); }
+
+    /* ---- SDL: KMS/DRM en Knulli, GLES 3.0 ---- */
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO) != 0) {
+        fprintf(stderr, "SDL: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0); /* la pantalla no necesita profundidad: el EFB sí */
+    SDL_DisplayMode dm;
+    int w = 640, h = 480;
+    if (SDL_GetCurrentDisplayMode(0, &dm) == 0) { w = dm.w; h = dm.h; }
+    window = SDL_CreateWindow("Pocket Native GC/Wii", 0, 0, w, h, SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN);
+    if (!window || !SDL_GL_CreateContext(window)) { fprintf(stderr, "GLES 3: %s\n", SDL_GetError()); return 1; }
+    SDL_GL_SetSwapInterval(1);
+    SDL_ShowCursor(SDL_DISABLE);
+    for (int i = 0; i < SDL_NumJoysticks(); i++)
+        if (SDL_IsGameController(i) && (pad = SDL_GameControllerOpen(i))) break;
+    SDL_AudioSpec want = {.freq = 32000, .format = AUDIO_S16LSB, .channels = 2, .samples = 1024}, got;
+    audio = SDL_OpenAudioDevice(NULL, 0, &want, &got, 0);
+    if (audio) SDL_PauseAudioDevice(audio, 0);
+
+    PnGlesConfig gc = {.screen_w = w, .screen_h = h, .efb_scale = scale, .texture_cache_mb = 96, .present = present};
+    if (data) { snprintf(path, sizeof path, "%s/shaders", data); gc.shader_cache_dir = strdup(path); }
+    if (gx_gles_init(&gc)) return 1;
+    gles = gx_gles_backend();
+    bridge = *gles;
+    bridge.sync_point = sync_point;
+    gx_init(&bridge);
+    int pre = gx_gles_precache(NULL);
+    if (pre) fprintf(stderr, "shaders precargados: %d\n", pre);
+
+    ring = malloc(RING);
+    ring_lock = SDL_CreateMutex();
+    ring_cond = SDL_CreateCond();
+    pn_gp_set_sink(gp_sink);
+    hw_set_audio_sink(audio_sink);
+    PnHwConfig hc = {.wii = wii, .pal = disc_game_id()[3] == 'P', .vi_frame = vi_frame};
+    hw_init(&hc, &cpu);
+    if (hc.pal) frame_ns = 1e9 / 50.0;
+
+    SDL_Thread* t = SDL_CreateThread(cpu_thread, "pn-cpu", NULL);
+    /* ---- bucle de la GPU ---- */
+    while (!quit) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) if (e.type == SDL_QUIT) quit = 1;
+        poll_pad();
+        size_t r = atomic_load_explicit(&ring_r, memory_order_relaxed);
+        size_t wpos = atomic_load_explicit(&ring_w, memory_order_acquire);
+        if (r == wpos) {
+            SDL_LockMutex(ring_lock);
+            SDL_CondWaitTimeout(ring_cond, ring_lock, 4);
+            SDL_UnlockMutex(ring_lock);
+            continue;
+        }
+        size_t at = r % RING, n = wpos - r;
+        if (n > RING - at) n = RING - at; /* hasta el final del anillo; el resto en la vuelta */
+        if (n > 256u << 10) n = 256u << 10; /* trozos de 256 KiB: los eventos no esperan */
+        gx_fifo_feed(ring + at, n);
+        atomic_store_explicit(&ring_r, r + n, memory_order_release);
+        SDL_CondSignal(ring_cond);
+    }
+    SDL_CondSignal(ring_cond);
+    SDL_WaitThread(t, NULL);
+    gx_gles_shutdown();
+    disc_close();
+    SDL_Quit();
+    return 0;
+}
