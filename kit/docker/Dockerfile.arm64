@@ -1,11 +1,11 @@
 # Imagen ARM64 para compilar el runtime de la consola.
-# Debian bullseye: glibc 2.31, la misma base que usan los ports de
-# PortMaster, así el binario corre en Knulli, muOS y ROCKNIX.
+# Debian 12 (bookworm): sigue con soporte. Debian 11 ya salió de
+# deb.debian.org y sus paquetes dan 404. glibc 2.36: Knulli trae una más nueva.
 # Construir (PC con Docker Desktop o WSL2 + binfmt/qemu):
 #   docker build --platform linux/arm64 -t pn-gcw-arm64 -f kit/docker/Dockerfile.arm64 kit/docker
-FROM --platform=linux/arm64 debian:bullseye
+FROM debian:bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake ninja-build pkg-config git ca-certificates \
-        libsdl2-dev libgles2-mesa-dev libegl1-mesa-dev \
+        libsdl2-dev libgles-dev libegl-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
