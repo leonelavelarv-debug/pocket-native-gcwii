@@ -65,7 +65,19 @@ target_link_libraries(pn_hw PUBLIC pn_core)
 if(PN_GAME_DIR)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(SDL2 REQUIRED sdl2)
-  find_library(GLESV2 NAMES GLESv2 REQUIRED)
+  # GLES: por pkg-config (Debian 12 / libglvnd) o, si no, por nombre;
+  # en la consola lo da el controlador Mali de Knulli
+  pkg_check_modules(GLES QUIET glesv2)
+  if(GLES_FOUND)
+    set(GLESV2 ${GLES_LINK_LIBRARIES})
+    if(NOT GLESV2)
+      set(GLESV2 ${GLES_LIBRARIES})
+    endif()
+  else()
+    find_library(GLESV2 NAMES GLESv2 libGLESv2.so.2 libGLESv2.so
+                 PATHS /usr/lib/aarch64-linux-gnu /usr/lib64 /usr/lib REQUIRED)
+  endif()
+  message(STATUS "GLES: ${GLESV2}")
   file(GLOB PN_CHUNKS "${PN_GAME_DIR}/chunks/*.c")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/glue.c"
     "/* generado: une el código de DolRecomp con el runtime */\n"

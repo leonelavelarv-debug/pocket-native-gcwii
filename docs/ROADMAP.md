@@ -21,6 +21,7 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.3: GLES por pkg-config o libGLESv2.so.2 (Debian 12)
 - [x] 0.2.2: imagen Docker en Debian 12 (bullseye ya no se descarga)
 - [x] 0.2.1: RELs a menos de 32 MiB del DOL (relbase + parche 0003), arregla "REL24 relocation target is out of range"
 - [x] Wiimote + Nunchuk + MotionPlus sintéticos con el mando de la RG35XX H (KPADReadEx, WPADProbe)
