@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/resource.h>
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { failures++; fprintf(stderr, "FALLA %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -126,6 +128,59 @@ int main(void) {
         CHECK(strcmp(b, "Skyloft") == 0);
         CHECK(access("/tmp/pn_nand/tmp/wiiking2.tmp", F_OK) != 0);
         CHECK(access("/tmp/pn_nand/title/00010000/534f5550/data/wiiking2.sav.pnbak", F_OK) != 0);
+    }
+
+    /* Temporal truncado (SD llena): Write y Close fallan, y el Rename posterior
+     * NO puede publicarlo. Se fuerza con el límite de tamaño de archivo del
+     * proceso (como la segunda auditoría), sin tocar una SD. */
+    {
+        if (system("printf '' > /tmp/pn_nand/tmp/wiiking2.tmp") != 0) failures++;
+        memset(pn_host(0x10105200u), 0, 0x40);
+        put_str(0x10105200u, "/tmp/wiiking2.tmp");
+        memset(pn_host(REQ), 0, 0x40);
+        W(REQ, 1); W(REQ + 0x0C, 0x10105200u); W(REQ + 0x10, 3);
+        int32_t t = ipc();
+        CHECK(t >= 0);
+        struct rlimit old, lim;
+        getrlimit(RLIMIT_FSIZE, &old);
+        lim = old;
+        lim.rlim_cur = 2;
+        signal(SIGXFSZ, SIG_IGN);
+        setrlimit(RLIMIT_FSIZE, &lim);
+        put_str(0x10106100u, "Eldin!!");
+        memset(pn_host(REQ), 0, 0x40);
+        W(REQ, 4); W(REQ + 8, (uint32_t)t); W(REQ + 0x0C, 0x10106100u); W(REQ + 0x10, 8);
+        CHECK(ipc() == -108);                 /* antes: 8 */
+        memset(pn_host(REQ), 0, 0x40);
+        W(REQ, 2); W(REQ + 8, (uint32_t)t);
+        CHECK(ipc() == -108);                 /* antes: 0 */
+        setrlimit(RLIMIT_FSIZE, &old);
+        memset(pn_host(REQ), 0, 0x40);
+        W(REQ, 6); W(REQ + 8, (uint32_t)fs); W(REQ + 0x0C, 8); W(REQ + 0x10, 0x10104100u); W(REQ + 0x14, 0x80);
+        CHECK(ipc() == -108);                 /* antes: 0 y la partida quedaba en 2 bytes */
+        FILE* sv = fopen("/tmp/pn_nand/title/00010000/534f5550/data/wiiking2.sav", "rb");
+        char b[16] = {0};
+        CHECK(sv != NULL);
+        if (sv) { CHECK(fread(b, 1, sizeof b - 1, sv) == 7); fclose(sv); }
+        CHECK(strcmp(b, "Skyloft") == 0);     /* la partida anterior, íntegra */
+        /* el juego reintenta con espacio: escribe bien, cierra bien y ahora sí publica */
+        if (system("printf '' > /tmp/pn_nand/tmp/wiiking2.tmp") != 0) failures++;
+        memset(pn_host(REQ), 0, 0x40);
+        W(REQ, 1); W(REQ + 0x0C, 0x10105200u); W(REQ + 0x10, 3);
+        t = ipc();
+        memset(pn_host(REQ), 0, 0x40);
+        W(REQ, 4); W(REQ + 8, (uint32_t)t); W(REQ + 0x0C, 0x10106100u); W(REQ + 0x10, 8);
+        CHECK(ipc() == 8);
+        memset(pn_host(REQ), 0, 0x40);
+        W(REQ, 2); W(REQ + 8, (uint32_t)t);
+        CHECK(ipc() == 0);
+        memset(pn_host(REQ), 0, 0x40);
+        W(REQ, 6); W(REQ + 8, (uint32_t)fs); W(REQ + 0x0C, 8); W(REQ + 0x10, 0x10104100u); W(REQ + 0x14, 0x80);
+        CHECK(ipc() == 0);
+        sv = fopen("/tmp/pn_nand/title/00010000/534f5550/data/wiiking2.sav", "rb");
+        memset(b, 0, sizeof b);
+        if (sv) { CHECK(fread(b, 1, sizeof b - 1, sv) == 8); fclose(sv); }
+        CHECK(memcmp(b, "Eldin!!", 8) == 0);
     }
 
     /* un archivo que no existe */

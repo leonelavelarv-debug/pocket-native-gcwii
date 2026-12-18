@@ -30,6 +30,7 @@ typedef struct PnGpuStats {
     size_t efb_copy_bytes; /* de ese total, las copias del EFB */
     unsigned efb_copies_dropped;     /* copias expulsadas por presupuesto (solo vivían en GPU) */
     unsigned efb_copies_overwritten; /* copias descartadas porque la CPU escribió encima */
+    unsigned budget_overflows;       /* veces que lo usado en un cuadro pasó de 1.5× el presupuesto */
 } PnGpuStats;
 extern PnGpuStats pn_gpu_stats;
 

@@ -38,4 +38,6 @@ fi
 $GPTOKEYB "pocket-native-gcw" &
 pm_platform_helper "$GAMEDIR/bin/@ID@/pocket-native-gcw" >/dev/null
 ./run.sh "@ID@" "@SCALE@" "@WII@"
+status=$?   # 3 = código sin recompilar; ver data/@ID@/log.txt
 pm_finish
+exit $status

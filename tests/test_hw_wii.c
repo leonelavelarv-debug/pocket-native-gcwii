@@ -1,0 +1,147 @@
+/* Hardware: casos de la segunda auditoría (18-12-2026).
+ *  - Wii: AI_CR en 0xCD006C00 no pisa el buzón de IPC (0xCD000000).
+ *  - Wii: DMA de audio desde MEM2 (antes se recortaba con la máscara de GC).
+ *  - VI: DI1 solo también interrumpe; cada comparador una vez por cuadro.
+ *  - Timebase: una escritura (mttbl) no se pierde en el siguiente evento.
+ *  - GameCube: un archivo ausente da error de DI (DEINT y 0xE0), no "terminado".
+ *  - Extracción sin main.dol: el disco no abre.
+ * Pocket Native GC/Wii — GPL-3.0-or-later. */
+#include "hw.h"
+#include "pn_cpu.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void pn_cpu_attach(CPUState* cpu);
+s64 pn_events_slice(void);
+void pn_events_advance(CPUState* ctx);
+void ios_init(const char* nand_dir, const char* game_id, int lang);
+
+static int failures;
+#define CHECK(c) do { if (!(c)) { failures++; fprintf(stderr, "FALLA %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+static CPUState cpu;
+static void step(int n) {
+    for (int i = 0; i < n; i++) {
+        cpu.downcount = 0;
+        (void)pn_events_slice();
+        cpu.downcount = 0;
+        pn_events_advance(&cpu);
+    }
+}
+
+static const int16_t* sink_ptr;
+static unsigned sink_rate;
+static void sink(const int16_t* p, unsigned frames, unsigned rate) { (void)frames; sink_ptr = p; sink_rate = rate; }
+
+static void p32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+static void wfile(const char* path, const void* d, size_t n) { FILE* f = fopen(path, "wb"); fwrite(d, 1, n, f); fclose(f); }
+
+static const char* make_gc_disc(int with_dol) {
+    const char* r = "/tmp/pn_hw_disc";
+    if (system("rm -rf /tmp/pn_hw_disc && mkdir -p /tmp/pn_hw_disc/sys /tmp/pn_hw_disc/files") != 0) return NULL;
+    uint8_t boot[0x440] = {0};
+    memcpy(boot, "PNTE01", 6);
+    p32(boot + 0x420, 0x10000); p32(boot + 0x424, 0x20000); p32(boot + 0x428, 0x30); p32(boot + 0x42C, 0x30);
+    char path[256];
+    snprintf(path, sizeof path, "%s/sys/boot.bin", r); wfile(path, boot, sizeof boot);
+    uint8_t bi2[0x2000] = {0};
+    snprintf(path, sizeof path, "%s/sys/bi2.bin", r); wfile(path, bi2, sizeof bi2);
+    if (with_dol) {
+        uint8_t dol[0x108] = {0};
+        p32(dol + 0x00, 0x100); p32(dol + 0x48, 0x80003100u); p32(dol + 0x90, 8); p32(dol + 0xE0, 0x80003100u);
+        p32(dol + 0x100, 0x38600001u); p32(dol + 0x104, 0x4E800020u);
+        snprintf(path, sizeof path, "%s/sys/main.dol", r); wfile(path, dol, sizeof dol);
+    }
+    /* FST: raíz + "a.bin" (5 bytes en 0x40000) que NO se copia: extracción rota */
+    uint8_t fst[0x30] = {0};
+    fst[0] = 1; p32(fst + 8, 2);
+    p32(fst + 12, 0); p32(fst + 16, 0x40000); p32(fst + 20, 5);
+    memcpy(fst + 24, "a.bin\0", 6);
+    snprintf(path, sizeof path, "%s/sys/fst.bin", r); wfile(path, fst, sizeof fst);
+    return r;
+}
+
+int main(void) {
+    /* ---------------- Wii ---------------- */
+    if (pn_mem_init(PN_CONSOLE_WII)) return 2;
+    pn_cpu_attach(&cpu);
+    PnHwConfig cfg = {.wii = 1};
+    hw_init(&cfg, &cpu);
+    if (system("rm -rf /tmp/pn_hw_nand && mkdir -p /tmp/pn_hw_nand") != 0) return 2;
+    ios_init("/tmp/pn_hw_nand", "PNTW01", 4);
+    hw_set_audio_sink(sink);
+
+    pn_w32(&cpu, 0xCD000000u, 0x10004000u);         /* PPCMSG: petición en MEM2 */
+    pn_w32(&cpu, 0xCD006C00u, 0x00000040u);         /* AI_CR por el espejo de Wii: DMA a 32 kHz */
+    CHECK(pn_r32(&cpu, 0xCD000000u) == 0x10004000u); /* antes: 0x40 */
+    CHECK(pn_r32(&cpu, 0xCC006C00u) == 0x40u);       /* antes: 0 */
+
+    /* DMA de audio desde MEM2: 0x10001000 */
+    pn_w16(&cpu, 0xCC005030u, 0x1000);
+    pn_w16(&cpu, 0xCC005032u, 0x1000);
+    pn_w16(&cpu, 0xCC005036u, 0x8001);
+    for (int i = 0; i < 2000 && !sink_ptr; i++) step(1);
+    CHECK(sink_ptr == (const int16_t*)pn_host(0x10001000u)); /* antes: 0x00001000 */
+    CHECK(sink_rate == 32000);                                 /* antes: 48000 */
+
+    /* Timebase: el juego escribe TBL (OSSetTime) y el reloj sigue desde ahí */
+    cpu.timebase = 0x10000000u;
+    step(1);
+    uint64_t t1 = cpu.timebase;
+    step(10);
+    CHECK(t1 >= 0x10000000u && cpu.timebase > t1); /* antes: volvía a ~0 */
+    pn_mem_shutdown();
+
+    /* ---------------- GameCube ---------------- */
+    if (pn_mem_init(PN_CONSOLE_GAMECUBE)) return 2;
+    memset(&cpu, 0, sizeof cpu);
+    pn_cpu_attach(&cpu);
+    PnHwConfig gc = {0};
+    hw_init(&gc, &cpu);
+
+    /* VI: solo DI1 en la línea 263 (segundo campo). Antes no saltaba nunca. */
+    pn_w32(&cpu, 0xCC002034u, (1u << 28) | (263u << 16));
+    int fires = 0;
+    uint64_t cycles_frame = (uint64_t)(486000000.0 / 59.94) * 2;
+    for (int i = 0; i < (int)(2 * cycles_frame / 4000) + 50; i++) { /* dos cuadros */
+        step(1);
+        uint32_t d1 = pn_r32(&cpu, 0xCC002034u);
+        if (d1 & 0x80000000u) {
+            fires++;
+            CHECK(pn_r32(&cpu, 0xCC003000u) & PI_INT_VI);
+            pn_w32(&cpu, 0xCC002034u, d1 & ~0x80000000u); /* reconocer */
+        }
+    }
+    CHECK(fires == 2);                                     /* una vez por cuadro */
+    CHECK(!(pn_r32(&cpu, 0xCC002030u) & 0x80000000u));     /* DI0 no habilitado: nada */
+
+    /* extracción sin main.dol: no abre */
+    CHECK(make_gc_disc(0) != NULL);
+    CHECK(disc_open("/tmp/pn_hw_disc") != 0);
+    /* con DOL pero con un archivo del FST ausente: error de DI */
+    CHECK(make_gc_disc(1) != NULL);
+    CHECK(disc_open("/tmp/pn_hw_disc") == 0);
+    pn_w32(&cpu, 0xCC006000u, 0x0000000Au);              /* DISR: máscaras de error y de fin */
+    pn_w32(&cpu, 0xCC006008u, 0xA8000000u);
+    pn_w32(&cpu, 0xCC00600Cu, 0x40000u >> 2);
+    pn_w32(&cpu, 0xCC006010u, 32);
+    pn_w32(&cpu, 0xCC006014u, 0x00100000u);
+    pn_w32(&cpu, 0xCC006018u, 32);
+    pn_w32(&cpu, 0xCC00601Cu, 1);
+    uint32_t disr = pn_r32(&cpu, 0xCC006000u);
+    CHECK(disr & 0x04u);                                   /* DEINT */
+    CHECK(!(disr & 0x10u));                                /* antes: TCINT, "terminado" */
+    CHECK(pn_r32(&cpu, 0xCC003000u) & PI_INT_DI);
+    pn_w32(&cpu, 0xCC006000u, 0x0000000Eu);              /* reconocer */
+    pn_w32(&cpu, 0xCC006008u, 0xE0000000u);              /* ¿qué error? */
+    pn_w32(&cpu, 0xCC00601Cu, 1);
+    CHECK(pn_r32(&cpu, 0xCC006020u) == 0x00031100u);
+    disc_close();
+    pn_mem_shutdown();
+
+    if (failures) return 1;
+    puts("hardware: AI/IPC en Wii, DMA desde MEM2, VI DI1, timebase y errores de disco OK");
+    return 0;
+}

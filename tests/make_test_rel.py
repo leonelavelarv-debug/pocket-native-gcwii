@@ -48,7 +48,7 @@ def rel(module_id, code, data, bss_size, imports, epilog=None):
     return h + body + code + data + imp_blob + rel_blob
 
 
-def main(out, pad=0):
+def main(out, pad=0, many=2):
     """pad: bytes de relleno en los datos del módulo 2, para forzar que el kit
     elija la ventana baja (debajo de 0x80000000) con una base no alineada a página."""
     out = Path(out)
@@ -64,6 +64,10 @@ def main(out, pad=0):
     m2 = rel(2, struct.pack(">II", 0x38600007, 0x4E800020), struct.pack(">I", 0x11223344) + b"\0" * pad, 0x10, {})
     (out / "a_first.rel").write_bytes(m1)
     (out / "b_second.rel").write_bytes(m2)
+    # --many N: N-2 módulos más, pequeños (como los 636 de Skyward Sword)
+    for i in range(3, many + 1):
+        code = struct.pack(">II", 0x38600000 | (i & 0x7FFF), 0x4E800020)  # li r3,i ; blr
+        (out / f"m{i:04d}.rel").write_bytes(rel(i, code, struct.pack(">I", i), 0x10, {}))
     # un DOL de 4 MiB de código (0x80003100-0x80403100) para elegir la base
     dol = bytearray(0x100)
     struct.pack_into(">I", dol, 0, 0x100)
@@ -75,4 +79,5 @@ def main(out, pad=0):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "/tmp/pn_rels", int(sys.argv[2], 0) if len(sys.argv) > 2 else 0)
+    main(sys.argv[1] if len(sys.argv) > 1 else "/tmp/pn_rels", int(sys.argv[2], 0) if len(sys.argv) > 2 else 0,
+         int(sys.argv[3], 0) if len(sys.argv) > 3 else 2)

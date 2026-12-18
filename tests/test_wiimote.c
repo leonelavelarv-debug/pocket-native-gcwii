@@ -77,6 +77,17 @@ int main(void) {
         pose30 = F(S + 0xC8);
         CHECK(fabsf(pose60 - pose30) < 1e-3f);
     }
+    /* lecturas muy seguidas (cada 0.1 ms durante 10 ms): la pose avanza igual
+     * que con una sola lectura a los 10 ms */
+    {
+        in.rx = 0.f; hle_set_wii_input(&in);
+        for (int i = 0; i < 60; i++) { c.timebase += FRAME; c.gpr[3] = 0; c.gpr[4] = S; c.gpr[5] = 16; dolrecomp_host_hook(&c, 0x80002000u); }
+        float rest = F(S + 0xD0); /* -sen(giro) */
+        in.rx = 1.f; hle_set_wii_input(&in);
+        for (int i = 0; i < 100; i++) { c.timebase += 6075u; c.gpr[3] = 0; c.gpr[4] = S; c.gpr[5] = 16; dolrecomp_host_hook(&c, 0x80002000u); }
+        float many = F(S + 0xD0);
+        CHECK(fabsf(many - rest) > 0.15f); /* antes: no se movía nada */
+    }
     /* canal 1: sin mando */
     c.gpr[3] = 1; c.gpr[4] = S; c.gpr[6] = RES;
     dolrecomp_host_hook(&c, 0x80002000u);

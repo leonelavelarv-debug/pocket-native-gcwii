@@ -12,7 +12,7 @@ para 3DS: todo lo pesado en la PC, solo lo indispensable en la consola.
 
 > No trae código, datos ni shaders de Nintendo. Necesitas tu propio disco.
 
-## Estado (0.2.4)
+## Estado (0.2.5)
 
 Base completa y probada en la PC; **todavía sin juego comercial arrancado**.
 Ver [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -25,6 +25,7 @@ Ver [docs/ROADMAP.md](docs/ROADMAP.md).
 | Disco: ISO de GC, carpeta extraída de GC/Wii | ✅ |
 | Wii: IOS (disco, NAND, SYSCONF), RELs en dirección fija, Wiimote/Nunchuk/MotionPlus sintéticos | ✅ 0.2.0 |
 | Correcciones de la auditoría del 18-12-2026 (guardados, gather pipe, RELs, lotes, EFB) | ✅ 0.2.4 ([detalle](docs/AUDITORIA-0.2.4.md)) |
+| Segunda auditoría (guardados truncados, kit con 636 RELs, AI/IPC, VI, borrado EFB, texturas) | ✅ 0.2.5 ([detalle](docs/AUDITORIA-0.2.5.md)) |
 | Zelda Skyward Sword (SOUP01): perfil, controles, búsqueda de funciones | ✅ listo para la primera prueba |
 | Audio (AX) | ⏳ fase 3 |
 

@@ -42,7 +42,9 @@ void hw_init(const PnHwConfig* cfg, CPUState* cpu);
 void hw_set_pad(int port, const PnPad* pad);
 /* La GPU avisa (desde su hilo) que terminó un dibujo o llegó a un token. */
 void hw_pe_finish(void);
-void hw_pe_token(uint16_t token);
+void hw_pe_token(uint16_t token);     /* BP 0x48: valor + interrupción */
+void hw_pe_set_token(uint16_t token); /* BP 0x47: solo el valor */
+void hw_set_audio_sink(void (*sink)(const int16_t* be_stereo, unsigned frames, unsigned rate));
 void hw_raise(uint32_t pi_cause);
 void hw_lower(uint32_t pi_cause);
 

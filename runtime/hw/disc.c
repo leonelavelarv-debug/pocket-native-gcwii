@@ -131,7 +131,12 @@ int disc_open(const char* p) {
     snprintf(path, sizeof path, "%s/sys/apploader.img", root);
     if (stat(path, &st) == 0) add_span(0x2440, (uint32_t)st.st_size, path);
     snprintf(path, sizeof path, "%s/sys/main.dol", root);
-    if (stat(path, &st) == 0) add_span(dol_off, (uint32_t)st.st_size, path);
+    if (stat(path, &st) != 0 || st.st_size < 0x100) {
+        /* sin DOL no hay juego: antes quedaba un hueco de ceros y se "arrancaba" en PC 0 */
+        fprintf(stderr, "disco: falta %s (¿extracción incompleta?)\n", path);
+        return -1;
+    }
+    add_span(dol_off, (uint32_t)st.st_size, path);
     snprintf(path, sizeof path, "%s/sys/fst.bin", root);
     uint8_t* fst = slurp(path, &n);
     if (!fst) return -1;

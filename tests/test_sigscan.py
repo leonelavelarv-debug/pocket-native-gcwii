@@ -39,7 +39,7 @@ rc = m.sigscan("main.dol", "db.dsy", "us.txt", ["OSLink", "KPADReadEx", "WPADPro
 conf = open("hooks.conf").read()
 assert f"OSLink 0x{a1:08X}" in conf, conf
 assert f"KPADReadEx 0x{a3:08X}" in conf, conf
-assert "WPADProbe" not in conf and rc == 1
+assert "WPADProbe" not in conf and rc == 3
 assert m.dolphin_checksum([0x38A00000]) == m.dolphin_checksum([0x38A00005])
 assert m.dolphin_checksum([0x38A00000]) != m.dolphin_checksum([0x3CA00000])
 # un mapa de Dolphin manda sobre todo

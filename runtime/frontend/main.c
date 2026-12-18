@@ -86,7 +86,7 @@ static const GxBackend* gles;
 static void sync_point(void) {
     gles->sync_point();
     if (gx.draw_done) { gx.draw_done = 0; hw_pe_finish(); }
-    if (gx.token_hit) { gx.token_hit = 0; hw_pe_token((uint16_t)gx.pe_token); }
+    if (gx.token_hit) { gx.token_hit = 0; if (gx.token_irq) hw_pe_token((uint16_t)gx.pe_token); else hw_pe_set_token((uint16_t)gx.pe_token); }
 }
 static GxBackend bridge;
 

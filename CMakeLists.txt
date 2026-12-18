@@ -147,6 +147,11 @@ if(PN_BUILD_TESTS)
   target_link_libraries(test_gp_flush PRIVATE pn_hw pn_core)
   add_test(NAME gp_flush COMMAND test_gp_flush)
 
+  add_executable(test_hw_wii tests/test_hw_wii.c)
+  target_include_directories(test_hw_wii PRIVATE runtime)
+  target_link_libraries(test_hw_wii PRIVATE pn_hw pn_core)
+  add_test(NAME hw_wii COMMAND test_hw_wii)
+
   add_executable(test_wiimote tests/test_wiimote.c)
   target_link_libraries(test_wiimote PRIVATE pn_core)
   add_test(NAME wiimote COMMAND test_wiimote)
@@ -157,6 +162,7 @@ if(PN_BUILD_TESTS)
     if(EXISTS "${PN_DOLRECOMP_DIR}/build/dolrecomp")
       add_test(NAME rels_pipeline COMMAND sh ${T}/test_rel_pipeline.sh "${PN_DOLRECOMP_DIR}/build/dolrecomp"
                ${CMAKE_CURRENT_SOURCE_DIR} "${PN_DOLRECOMP_DIR}/src")
+      add_test(NAME kit_wii COMMAND bash ${T}/test_kit_wii.sh ${CMAKE_CURRENT_SOURCE_DIR} "${PN_DOLRECOMP_DIR}")
     endif()
   endif()
 

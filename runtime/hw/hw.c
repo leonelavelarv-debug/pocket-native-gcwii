@@ -94,10 +94,57 @@ static void ai_dma_done(void);
 #define GP_MAX_LATENCY_CYCLES 65536u
 static uint64_t gp_pending_since;
 
+/* ---- VI: los cuatro comparadores de pantalla (DI0-DI3) ------------------------------
+ * Cada DIx (0x30..0x3C) tiene VCT (bits 16-25, línea 1..N del cuadro) y
+ * habilitación (bit 28); al pasar el haz por esa línea se pone el bit 31 y
+ * salta la interrupción de VI. Un cuadro entrelazado son dos campos
+ * (525 líneas NTSC / 625 PAL); sin entrelazar (VI_DCR.NIN) es un campo.
+ * El SDK pone DI0 y DI1 en campos distintos: así hay retrazado en cada campo.
+ * Antes solo se miraba DI0 y siempre al principio. */
+static uint64_t vi_frame_start;
+static unsigned vi_fired;
+static void vi_geometry(uint64_t* frame_len, unsigned* lines) {
+    int nin = (rd16(B_VI, 0x02) >> 2) & 1;
+    *frame_len = nin ? vi_period : 2 * vi_period;
+    *lines = nin ? (cfg.pal ? 313u : 263u) : (cfg.pal ? 625u : 525u);
+}
+static unsigned vi_line(void) {
+    uint64_t len; unsigned lines;
+    vi_geometry(&len, &lines);
+    if (!len) return 1;
+    return 1u + (unsigned)((cycles - vi_frame_start) % len * lines / len);
+}
+static void vi_comparators(void) {
+    uint64_t len; unsigned lines;
+    vi_geometry(&len, &lines);
+    if (!len) return;
+    if (cycles - vi_frame_start >= len) {
+        vi_frame_start += (cycles - vi_frame_start) / len * len;
+        vi_fired = 0;
+    }
+    unsigned line = 1u + (unsigned)((cycles - vi_frame_start) * lines / len);
+    for (unsigned i = 0; i < 4; i++) {
+        uint32_t r = rd32(B_VI, 0x30 + 4 * i);
+        if (!(r & (1u << 28)) || (vi_fired & (1u << i))) continue;
+        if (line >= ((r >> 16) & 0x3FFu)) {
+            vi_fired |= 1u << i;
+            wr32(B_VI, 0x30 + 4 * i, r | 0x80000000u);
+            hw_raise(PI_INT_VI);
+        }
+    }
+}
+
+/* Timebase = ciclos / 12 + desfase. Si el juego escribió TBL/TBU (mttbl,
+ * mttbu: OSSetTime), ctx->timebase ya no es lo que dejamos: se toma como el
+ * nuevo origen en vez de pisarlo con el reloj (antes la escritura se perdía). */
+static uint64_t tb_offset, tb_last;
+
 void pn_events_advance(CPUState* ctx) {
     s64 used = last_slice - ctx->downcount;
+    uint64_t before = cycles;
     cycles += (uint64_t)(used > 0 ? used : 0);
-    ctx->timebase = cycles / TB_DIV;
+    if (ctx->timebase != tb_last) tb_offset = ctx->timebase - before / TB_DIV;
+    ctx->timebase = tb_last = cycles / TB_DIV + tb_offset;
 
     if (pn_gp_pending()) {
         if (!gp_pending_since) gp_pending_since = cycles ? cycles : 1;
@@ -110,11 +157,9 @@ void pn_events_advance(CPUState* ctx) {
 
     if (cycles >= next_vi) {
         next_vi += vi_period;
-        /* DI0: interrupción de pantalla al principio del cuadro */
-        uint32_t di0 = rd32(B_VI, 0x30);
-        if (di0 & (1u << 28)) { wr32(B_VI, 0x30, di0 | 0x80000000u); hw_raise(PI_INT_VI); }
         if (cfg.vi_frame) cfg.vi_frame();
     }
+    vi_comparators();
     if (next_ai && cycles >= next_ai) ai_dma_done();
     if (cfg.wii) ios_tick();
 
@@ -135,6 +180,7 @@ void hw_pe_finish(void) {
     wr16(B_PE, 0x0A, sr | 0x8);
     if (sr & 0x2) hw_raise(PI_INT_PE_FINISH);
 }
+void hw_pe_set_token(uint16_t t) { wr16(B_PE, 0x0E, t); }
 void hw_pe_token(uint16_t t) {
     wr16(B_PE, 0x0E, t);
     uint16_t sr = rd16(B_PE, 0x0A);
@@ -182,25 +228,36 @@ static void si_transfer(void) {
 }
 
 /* ---- DI de GameCube: lecturas del disco ------------------------------------------------ */
+/* error de la unidad para el comando 0xE0 (se queda hasta una lectura buena) */
+static uint32_t di_error;
+
 static void di_command(void) {
+    int failed = 0;
     uint32_t c0 = rd32(B_DI, 0x08), c1 = rd32(B_DI, 0x0C), c2 = rd32(B_DI, 0x10);
-    uint32_t mar = rd32(B_DI, 0x14) & 0x03FFFFE0u, len = rd32(B_DI, 0x18);
+    uint32_t mar = rd32(B_DI, 0x14) & (cfg.wii ? 0x1FFFFFE0u : 0x03FFFFE0u), len = rd32(B_DI, 0x18);
     switch (c0 >> 24) {
     case 0xA8: /* leer */
-        if (len) disc_read((uint64_t)c1 << 2, pn_host(mar), c2 < len ? c2 : len);
-        wr32(B_DI, 0x18, 0);
+        if (len && disc_read((uint64_t)c1 << 2, pn_host(mar), c2 < len ? c2 : len)) {
+            failed = 1;
+            di_error = 0x00031100u; /* lectura irrecuperable */
+        } else {
+            di_error = 0;
+            wr32(B_DI, 0x18, 0);
+        }
         break;
     case 0x12: /* inquiry */
         memset(pn_host(mar), 0, len > 0x20 ? 0x20 : len);
         wr32(B_DI, 0x18, 0);
         break;
-    case 0xE0: wr32(B_DI, 0x20, 0); break; /* estado de error: ninguno */
+    case 0xE0: wr32(B_DI, 0x20, di_error); break; /* estado de error de la unidad */
     default: break; /* buscar, parar motor, streaming de audio: no hace falta */
     }
     wr32(B_DI, 0x1C, rd32(B_DI, 0x1C) & ~1u);
-    uint32_t sr = rd32(B_DI, 0x00) | 0x10; /* TCINT */
+    /* DISR: bit 4 TCINT (terminó) con máscara en bit 3; bit 2 DEINT (error)
+     * con máscara en bit 1. Un fallo ya no se anuncia como transferencia hecha. */
+    uint32_t sr = rd32(B_DI, 0x00) | (failed ? 0x04u : 0x10u);
     wr32(B_DI, 0x00, sr);
-    if (sr & 0x08) hw_raise(PI_INT_DI);
+    if ((failed && (sr & 0x02)) || (!failed && (sr & 0x08))) hw_raise(PI_INT_DI);
 }
 
 /* ---- DSP y AI ---------------------------------------------------------------------- */
@@ -230,7 +287,8 @@ static void ai_dma_start(void) {
     next_ai = cycles + (ai_period ? ai_period : 1000);
 }
 static void ai_dma_done(void) {
-    uint32_t addr = ((uint32_t)(rd16(B_DSP, 0x30) & 0x3FF) << 16) | (rd16(B_DSP, 0x32) & 0xFFE0u);
+    /* parte alta: 10 bits en GameCube (24 MiB), 13 en Wii para llegar a MEM2 */
+    uint32_t addr = ((uint32_t)(rd16(B_DSP, 0x30) & (cfg.wii ? 0x1FFFu : 0x3FFu)) << 16) | (rd16(B_DSP, 0x32) & 0xFFE0u);
     uint32_t blocks = rd16(B_DSP, 0x36) & 0x7FFFu;
     if (audio_sink && blocks) audio_sink((const int16_t*)pn_host(addr), blocks * 8, ai_dma_rate());
     uint16_t cr = rd16(B_DSP, 0x0A);
@@ -243,8 +301,10 @@ static void ai_dma_done(void) {
 /* ---- lecturas y escrituras ------------------------------------------------------------ */
 static int block_of(uint32_t ea, unsigned* off) {
     uint32_t a = ea & 0x00FFFFFFu;
-    int wii_hw = (ea >> 24) == 0xCD;
-    if (wii_hw) { *off = a & 0x3FF; return B_HW; }
+    /* 0xCD: en Wii, Hollywood (IPC y compañía) en 0xCD000000/0xCD800000, y un
+     * espejo de DI/SI/EXI/AI en 0xCD006000-0xCD006FFF (mapa de Dolphin). Antes
+     * todo 0xCD iba a IPC con 10 bits: AI_CR (0xCD006C00) pisaba el buzón. */
+    if ((ea >> 24) == 0xCD && (a >> 12) != 0x6) { *off = a & 0x3FF; return B_HW; }
     switch (a >> 12) {
     case 0x0: *off = a & 0xFF; return B_CP;
     case 0x1: *off = a & 0xFF; return B_PE;
@@ -282,8 +342,7 @@ uint32_t pn_mmio_read(uint32_t ea, unsigned size) {
         break;
     case B_VI:
         if (off == 0x2C) { /* línea actual */
-            uint64_t in = vi_period ? (cycles % vi_period) : 0;
-            wr16(B_VI, 0x2C, (uint16_t)(1 + in * 525 / (vi_period ? vi_period : 1)));
+            wr16(B_VI, 0x2C, (uint16_t)vi_line());
         }
         break;
     case B_CP:
@@ -421,8 +480,11 @@ void hw_init(const PnHwConfig* c, CPUState* ctx) {
     cpu = ctx;
     memset(regs, 0, sizeof regs);
     cycles = 0;
+    tb_offset = tb_last = 0;
     vi_period = (uint64_t)(cfg.cpu_hz / (cfg.pal ? 50.0 : 59.94));
     next_vi = vi_period;
+    vi_frame_start = 0;
+    vi_fired = 0;
     next_ai = 0;
     dec_value = 0x7FFFFFFF;
     dec_set_at = 0;

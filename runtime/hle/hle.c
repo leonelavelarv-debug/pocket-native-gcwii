@@ -208,9 +208,12 @@ static void fill_kpad(uint32_t a, uint64_t tb) {
     if (tb) {
         frames = st.last_tb && tb >= st.last_tb ? (float)((double)(tb - st.last_tb) * 60.0 / WII_TB_HZ) : 1.f;
         if (frames > 6.f) frames = 6.f; /* pausa larga: no dar un latigazo */
-        st.last_tb = tb;
     }
-    int advance = frames >= 0.03f; /* lecturas a menos de ~0.5 ms: misma muestra */
+    /* lecturas a menos de ~0.5 ms: misma muestra. La marca de tiempo solo
+     * avanza cuando se integra: muchas lecturas seguidas suman su tiempo
+     * (antes cada una reiniciaba el reloj y la espada no se movía nunca). */
+    int advance = frames >= 0.03f;
+    if (tb && advance) st.last_tb = tb;
 
     /* pose de la espada: sigue al stick derecho (salvo en modo puntero) */
     float ty = in.pointer_mode ? 0.f : -in.rx * tune.max_yaw;

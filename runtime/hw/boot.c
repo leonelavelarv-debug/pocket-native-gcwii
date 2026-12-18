@@ -28,6 +28,30 @@ int boot_game(CPUState* cpu, int wii, PnBootInfo* info) {
     uint8_t dh[0x100];
     if (disc_read(dol_off, dh, sizeof dh)) return -1;
     uint32_t tmin = 0xFFFFFFFFu, tmax = 0;
+    /* validar antes de copiar nada: secciones dentro de la RAM, al menos una de
+     * código y la entrada dentro de una de ellas */
+    {
+        uint32_t ram_end = wii ? 0x94000000u : 0x81800000u, entry = be32(dh + 0xE0);
+        int code = 0, entry_ok = 0;
+        for (int i = 0; i < 18; i++) {
+            uint32_t addr = be32(dh + 0x48 + 4 * i), size = be32(dh + 0x90 + 4 * i);
+            if (!size) continue;
+            int in_ram = (addr >= 0x80000000u && addr + size <= 0x81800000u && addr + size > addr) ||
+                         (wii && addr >= 0x90000000u && addr + size <= ram_end && addr + size > addr);
+            if (!in_ram) {
+                fprintf(stderr, "arranque: la sección %d del DOL (%08X, %u bytes) está fuera de la RAM\n", i, addr, size);
+                return -1;
+            }
+            if (i < 7) {
+                code = 1;
+                if (entry >= addr && entry < addr + size) entry_ok = 1;
+            }
+        }
+        if (!code || !entry_ok || (entry & 3)) {
+            fprintf(stderr, "arranque: DOL no válido (secciones de código: %d, entrada %08X)\n", code, entry);
+            return -1;
+        }
+    }
     for (int i = 0; i < 18; i++) {
         uint32_t off = be32(dh + 4 * i), addr = be32(dh + 0x48 + 4 * i), size = be32(dh + 0x90 + 4 * i);
         if (!size || !addr) continue;

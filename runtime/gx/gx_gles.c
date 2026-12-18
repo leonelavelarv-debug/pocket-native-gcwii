@@ -262,16 +262,54 @@ static void tex_evict_if_needed(void) {
             }
             if (oldest) pn_gpu_stats.efb_copies_dropped++;
         }
-        if (!oldest) break; /* todo se usa en este cuadro: se tolera el exceso */
+        if (!oldest) { /* todo se usa en este cuadro: se tolera el exceso, pero se registra */
+            if (pn_gpu_stats.texture_bytes > hard) {
+                static unsigned last_warn = 0xFFFFFFFFu;
+                pn_gpu_stats.budget_overflows++;
+                if (last_warn == 0xFFFFFFFFu || gx.frame - last_warn >= 300) {
+                    last_warn = gx.frame;
+                    fprintf(stderr, "gx: %.1f MiB de texturas en uso en un cuadro (presupuesto %zu MiB)\n",
+                            (double)pn_gpu_stats.texture_bytes / 1048576.0, limit >> 20);
+                }
+            }
+            break;
+        }
         tex_free(oldest);
     }
 }
 
 /* Huella de la RAM donde el juego pidió la copia. Si la CPU la reescribe
  * (otra textura cargada en el mismo sitio), la copia ya no es válida. */
+/* Huella de TODO el destino, sin leerlo entero cada cuadro: los primeros
+ * 4 KiB completos y luego 32 bytes cada 512. Una escritura de la CPU en
+ * cualquier tramo de 512 bytes la detecta (antes solo miraba 4 KiB). */
 static uint64_t efb_dest_hash(uint32_t addr, uint32_t len) {
     const uint8_t* p = gx_guest_ptr(addr);
-    return p ? gx_hash64(p, len, 0xEFB) : 0;
+    if (!p || !len) return 0;
+    uint32_t head = len < 4096u ? len : 4096u;
+    uint64_t h = gx_hash64(p, head, 0xEFB);
+    for (uint32_t off = 4096u; off < len; off += 512u) {
+        const uint8_t* q = gx_guest_ptr(addr + off);
+        if (!q) break;
+        h = gx_hash64(q, len - off < 32u ? len - off : 32u, h);
+    }
+    return h;
+}
+
+/* bytes que ocupa en RAM una copia del EFB (formato de destino, en bloques
+ * de 32 bytes como las texturas del GX) */
+static uint32_t efb_copy_ram_size(uint32_t trig, unsigned w, unsigned h) {
+    unsigned tpf = GX_BITS(trig, 3, 4);
+    unsigned real = tpf / 2 + (tpf & 1) * 8; /* EFBCopyFormat de Dolphin */
+    unsigned bpp, bw, bh;
+    switch (real) {
+    case 0: bpp = 4; bw = 8; bh = 8; break;                      /* R4/I4 */
+    case 1: case 2: case 7: case 8: case 9: case 10: bpp = 8; bw = 8; bh = 4; break;
+    case 6: bpp = 32; bw = 4; bh = 4; break;                     /* RGBA8 */
+    default: bpp = 16; bw = 4; bh = 4; break;                    /* RA8, RGB565, RGB5A3, RG8, GB8 */
+    }
+    uint32_t ww = (w + bw - 1) / bw * bw, hh = (h + bh - 1) / bh * bh;
+    return ww * hh * bpp / 8;
 }
 static int efb_copy_still_valid(TexEntry* e) {
     if (e->checked_frame == gx.frame) return 1; /* una comprobación por cuadro */
@@ -282,17 +320,29 @@ static int efb_copy_still_valid(TexEntry* e) {
     return 0;
 }
 
+/* Tabla abierta de 16 sondeos. Dos correcciones de 0.2.5:
+ *  - la búsqueda recorre TODA la cadena antes de usar un hueco: al expulsar
+ *    una entrada intermedia, la búsqueda paraba en el hueco y perdía de
+ *    vista una textura que seguía más adelante (y la duplicaba);
+ *  - hash de Fibonacci: con (addr >> 5) a secas, los destinos alineados a
+ *    64 KiB (habituales en copias del EFB) caían todos en el mismo sondeo. */
+#define TEX_SLOT_BITS 11 /* TEX_CAP = 2048 */
+_Static_assert(TEX_CAP == (1 << TEX_SLOT_BITS), "TEX_CAP y TEX_SLOT_BITS");
 static TexEntry* tex_slot(uint32_t addr) {
-    unsigned slot = (addr >> 5) & (TEX_CAP - 1);
+    unsigned slot = (unsigned)(((addr >> 5) * 2654435761u) >> (32 - TEX_SLOT_BITS)) & (TEX_CAP - 1);
+    TexEntry* hole = NULL;
     for (unsigned probe = 0; probe < 16; probe++) {
         TexEntry* e = &textures[(slot + probe) & (TEX_CAP - 1)];
-        if (!e->tex || e->addr == addr) return e;
+        if (e->tex && e->addr == addr) return e;
+        if (!e->tex && !hole) hole = e;
     }
-    /* lleno en esta zona: se recicla el menos usado */
-    TexEntry* victim = &textures[slot];
-    for (unsigned probe = 1; probe < 16; probe++) {
+    if (hole) return hole;
+    /* lleno en esta zona: se recicla el menos usado, mejor si no es de este cuadro */
+    TexEntry* victim = NULL;
+    for (unsigned probe = 0; probe < 16; probe++) {
         TexEntry* e = &textures[(slot + probe) & (TEX_CAP - 1)];
-        if (e->used_frame < victim->used_frame) victim = e;
+        int cur_busy = victim && victim->used_frame == gx.frame, e_busy = e->used_frame == gx.frame;
+        if (!victim || (cur_busy && !e_busy) || (cur_busy == e_busy && e->used_frame < victim->used_frame)) victim = e;
     }
     tex_free(victim);
     return victim;
@@ -346,6 +396,9 @@ static GLuint bind_texture(unsigned map) {
             pn_gpu_stats.texture_bytes += out;
             pn_gpu_stats.texture_uploads++;
             e->addr = addr; e->fmt = fmt; e->w = w; e->h = h; e->tlut_key = tlut_key; e->from_efb = 0;
+            /* marcar el uso ANTES de expulsar: si no, la textura recién subida era
+             * la candidata más vieja y se borraba a sí misma (id GL 0) */
+            e->used_frame = gx.frame;
             tex_evict_if_needed();
         } else {
             glBindTexture(GL_TEXTURE_2D, e->tex);
@@ -745,8 +798,7 @@ static void gles_efb_copy(void) {
             pn_gpu_stats.efb_copy_bytes += e->bytes;
         }
         e->addr = dest; e->w = (unsigned)tw; e->h = (unsigned)th; e->from_efb = 1; e->used_frame = gx.frame;
-        e->ram_len = (uint32_t)tw * (uint32_t)th * 2u; /* 16 bits por texel: el caso común */
-        if (e->ram_len > 4096u) e->ram_len = 4096u;
+        e->ram_len = efb_copy_ram_size(trig, (unsigned)tw, (unsigned)th);
         e->ram_hash = efb_dest_hash(dest, e->ram_len);
         e->checked_frame = gx.frame;
         if (fresh) tex_evict_if_needed(); /* la copia nueva está en uso: no se expulsa a sí misma */
@@ -764,14 +816,31 @@ static void gles_efb_copy(void) {
          * formato de GX en el destino, solo para juegos que lo necesiten */
     }
     if (GX_BITS(trig, 11, 1)) { /* borrar el EFB después de copiar */
-        uint32_t ar = gx.bp[0x4F], gb = gx.bp[0x50], z = gx.bp[0x51] & 0xFFFFFFu;
-        glDisable(GL_SCISSOR_TEST);
-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glDepthMask(GL_TRUE);
-        glClearColor((float)GX_BITS(ar, 0, 8) / 255.f, (float)GX_BITS(gb, 8, 8) / 255.f, (float)GX_BITS(gb, 0, 8) / 255.f,
-                     (float)GX_BITS(ar, 8, 8) / 255.f);
-        glClearDepthf((float)z / 16777215.f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        /* Solo el rectángulo copiado y con los permisos del PE (como el GX y
+         * Dolphin): color si colorupdate, alfa si alphaupdate, profundidad si
+         * zmode.update. Sin alfa en el formato del EFB, el alfa queda a 1.
+         * Antes se borraba toda la imagen con todas las máscaras abiertas. */
+        uint32_t ar = gx.bp[0x4F], gb = gx.bp[0x50], z = gx.bp[0x51] & 0xFFFFFFu, cm = gx.bp[0x41];
+        int has_alpha = GX_BITS(gx.bp[0x43], 0, 3) == 1; /* RGBA6_Z24 */
+        GLboolean cu = GX_BITS(cm, 3, 1) ? GL_TRUE : GL_FALSE;
+        GLboolean au = (!has_alpha || GX_BITS(cm, 4, 1)) ? GL_TRUE : GL_FALSE;
+        GLboolean zu = GX_BITS(gx.bp[0x40], 4, 1) ? GL_TRUE : GL_FALSE;
+        if (cu || au || zu) {
+            int x0 = (int)(sx * s), y0 = (int)(sy * s);
+            int x1 = (int)((sx + sw) * s + 0.5f), y1 = (int)((sy + sh) * s + 0.5f);
+            if (x1 > efb_w) x1 = efb_w;
+            if (y1 > efb_h) y1 = efb_h;
+            glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(x0, y0, x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0);
+            glColorMask(cu, cu, cu, au);
+            glDepthMask(zu);
+            glClearColor((float)GX_BITS(ar, 0, 8) / 255.f, (float)GX_BITS(gb, 8, 8) / 255.f, (float)GX_BITS(gb, 0, 8) / 255.f,
+                         has_alpha ? (float)GX_BITS(ar, 8, 8) / 255.f : 1.f);
+            glClearDepthf((float)z / 16777215.f);
+            glClear((cu || au ? GL_COLOR_BUFFER_BIT : 0u) | (zu ? GL_DEPTH_BUFFER_BIT : 0u));
+        }
+        /* el siguiente dibujo vuelve a poner sus máscaras y su recorte */
         gx.dirty |= GX_DIRTY_PE | GX_DIRTY_SCISSOR;
     }
 }

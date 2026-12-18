@@ -128,6 +128,77 @@ int main(void) {
     CHECK(pn_gpu_stats.efb_copies_overwritten == before + 1);
     CHECK(glGetError() == GL_NO_ERROR);
 
+    /* ---- 3) borrar tras copiar: solo el rectángulo y con las máscaras del PE ---- */
+    {
+        GLint efb = 0;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &efb);
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)efb);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glClearColor(1, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);                 /* todo rojo */
+        bp(0x43000000u);                              /* RGB8_Z24 */
+        bp(0x41000018u);                              /* color y alfa habilitados */
+        bp(0x40000010u);                              /* z: escribir */
+        bp(0x4F00FF00u); bp(0x5000FF00u);             /* borrar a verde */
+        bp(0x49000000u); bp(0x4A000000u | (31u << 10) | 31u); /* 32x32 desde el origen */
+        bp(0x4B000000u | (0x00200000u >> 5));
+        bp(0x52000800u);                              /* a textura y borrar */
+        uint8_t px[4];
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)efb);
+        glReadPixels(2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        CHECK(px[0] == 0 && px[1] == 255);            /* dentro: verde */
+        glReadPixels(60, 60, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        CHECK(px[0] == 255 && px[1] == 0);            /* fuera: sigue rojo (antes: verde) */
+        bp(0x41000010u);                              /* sin permiso de color */
+        bp(0x4F00FF00u); bp(0x500000FFu);             /* azul */
+        bp(0x52000800u);
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)efb);
+        glReadPixels(2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        CHECK(px[1] == 255 && px[2] == 0);            /* sigue verde (antes: azul) */
+        bp(0x41000018u);
+        CHECK(glGetError() == GL_NO_ERROR);
+    }
+
+    /* ---- 4) copia RGBA8 de 128x128 (64 KiB en RAM): la CPU escribe en +8 KiB ---- */
+    {
+        uint32_t D = 0x00300000u;
+        gx.frame++;
+        bp(0x49000000u); bp(0x4A000000u | (127u << 10) | 127u);
+        bp(0x4B000000u | (D >> 5));
+        bp(0x52000060u);                              /* formato RGBA8, a textura */
+        unsigned ow = pn_gpu_stats.efb_copies_overwritten;
+        gx.frame++;
+        memset(pn_host(D + 8192u), 0x33, 64);         /* fuera de los primeros 4 KiB */
+        bp(0x88000000u | (6u << 20) | (127u << 10) | 127u);
+        bp(0x94000000u | (D >> 5));
+        gx.dirty |= GX_DIRTY_TEXTURES;
+        be->draw(&d);
+        be->sync_point();
+        CHECK(pn_gpu_stats.efb_copies_overwritten == ow + 1); /* antes: 0, seguía la copia vieja */
+    }
+
+    /* ---- 5) cuatro texturas de 4 MiB en un cuadro con presupuesto de 8 MiB ---- */
+    {
+        gx.frame++;
+        for (unsigned i = 0; i < 4; i++) {
+            uint32_t a = 0x00800000u + i * 0x400000u;
+            memset(pn_host(a), (int)(0x10 * (i + 1)), 0x400000);
+            bp(0x88000000u | (6u << 20) | (1023u << 10) | 1023u); /* 1024x1024 RGBA8 */
+            bp(0x94000000u | (a >> 5));
+            gx.dirty |= GX_DIRTY_TEXTURES;
+            be->draw(&d);
+            GLint bound = 0;
+            glActiveTexture(GL_TEXTURE0);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+            CHECK(bound != 0 && glIsTexture((GLuint)bound)); /* antes: 0 en la 2.ª y la 4.ª */
+            be->sync_point();
+        }
+        CHECK(glGetError() == GL_NO_ERROR);
+        printf("texturas: %.1f MiB en uso en el cuadro, %u sobrepasos registrados\n",
+               (double)pn_gpu_stats.texture_bytes / 1048576.0, pn_gpu_stats.budget_overflows);
+    }
+
     gx_gles_shutdown();
     pn_mem_shutdown();
     if (failures) return 1;

@@ -63,7 +63,30 @@ int ios_irq_pending(void) { return (irq_flag & irq_mask & IRQ_IPC) != 0; }
 
 /* ---- descriptores -------------------------------------------------------------- */
 enum { D_FREE, D_DI, D_FS, D_ES, D_STM_IMM, D_STM_EVT, D_NULL_HOLD, D_FILE };
-typedef struct Fd { int kind; FILE* f; char host[1200]; long size; int written; } Fd;
+typedef struct Fd { int kind; FILE* f; char host[1200]; long size; int written, error; } Fd;
+
+/* Archivos que se cerraron tras un error de escritura (SD llena, E/S).
+ * Un juego guarda en un temporal y luego lo renombra sobre la partida: si el
+ * temporal quedó a medias, ese Rename tiene que fallar y la partida anterior
+ * quedarse como estaba, aunque el juego no mire el resultado del Write. */
+#define POISON_MAX 16
+static char poisoned[POISON_MAX][1200];
+static void poison_set(const char* host, int bad) {
+    int free_slot = -1;
+    for (int i = 0; i < POISON_MAX; i++) {
+        if (poisoned[i][0] && strcmp(poisoned[i], host) == 0) {
+            if (!bad) poisoned[i][0] = 0;
+            return;
+        }
+        if (!poisoned[i][0] && free_slot < 0) free_slot = i;
+    }
+    if (bad) snprintf(poisoned[free_slot >= 0 ? free_slot : 0], sizeof poisoned[0], "%s", host);
+}
+static int poison_has(const char* host) {
+    for (int i = 0; i < POISON_MAX; i++)
+        if (poisoned[i][0] && strcmp(poisoned[i], host) == 0) return 1;
+    return 0;
+}
 static Fd fds[32];
 
 static int new_fd(int kind) {
@@ -192,8 +215,12 @@ static void sync_parent(const char* file) {
 static int nand_rename(const char* from, const char* to) {
     struct stat st;
     if (stat(from, &st) != 0) return FS_ENOENT; /* el destino queda intacto */
+    if (poison_has(from)) {
+        fprintf(stderr, "nand: no se publica %s: su escritura falló (se conserva el destino)\n", from);
+        return FS_ENOSPC;
+    }
     mkdirs_for(to);
-    if (rename(from, to) == 0) { sync_parent(to); return 0; }
+    if (rename(from, to) == 0) { poison_set(to, 0); sync_parent(to); return 0; }
     if (errno != EEXIST && errno != ENOTEMPTY && errno != EPERM && errno != EACCES) return FS_EUNKNOWN;
     char bak[1300];
     snprintf(bak, sizeof bak, "%s.pnbak", to);
@@ -235,6 +262,7 @@ static int fs_ioctl(uint32_t cmd, uint32_t in, uint32_t out, uint32_t outlen) {
         guest_str(in, p, 64);
         if (nand_path(p, host, sizeof host)) return -101;
         if (remove(host) != 0) return FS_ENOENT;
+        poison_set(host, 0);
         return 0;
     case 8: { /* Rename */
         char p2[80], host2[1200];
@@ -377,10 +405,12 @@ static int handle(uint32_t a) {
         if (fd && fd->kind == D_FILE && fd->f) {
             /* un guardado no está a salvo hasta llegar a la SD */
             if (fd->written) {
-                if (fflush(fd->f) != 0 || fsync(fileno(fd->f)) != 0) result = FS_ENOSPC;
+                if (fflush(fd->f) != 0 || fsync(fileno(fd->f)) != 0) fd->error = 1;
             }
-            if (fclose(fd->f) != 0 && result == 0) result = FS_ENOSPC;
+            if (fclose(fd->f) != 0) fd->error = 1;
             fd->f = NULL;
+            if (fd->written) poison_set(fd->host, fd->error); /* bien escrito: deja de estar marcado */
+            if (fd->error) result = FS_ENOSPC;
         }
         if (fd) fd->kind = D_FREE;
         break;
@@ -391,11 +421,12 @@ static int handle(uint32_t a) {
             else {
                 size_t w = fwrite(pn_host(buf), 1, len, fd->f);
                 fd->written = 1;
-                if (fflush(fd->f) != 0 || w < len) {
-                    /* SD llena o error de E/S: no fingir que se escribió */
-                    clearerr(fd->f);
-                    result = w ? (int32_t)w : FS_ENOSPC;
-                } else result = (int32_t)w;
+                if (w < len || fflush(fd->f) != 0 || ferror(fd->f)) {
+                    /* SD llena o error de E/S: no fingir que se escribió. El error
+                     * queda en el descriptor hasta cerrar (y marca el archivo). */
+                    fd->error = 1;
+                    result = FS_ENOSPC;
+                } else result = fd->error ? FS_ENOSPC : (int32_t)w;
                 long pos = ftell(fd->f);
                 if (pos > fd->size) fd->size = pos;
             }

@@ -66,13 +66,22 @@ sync_tree() {
     fi
     rm -rf "$new"
 }
-# el encabezado generado tiene que llevar la CPU pedida (Broadway en Wii)
+# Primer resultado de find SIN tuberías: con pipefail, `find | head -1` puede
+# morir por SIGPIPE cuando hay cientos de resultados (636 RELs de SOUP01).
+first() { find "$@" -print -quit; }
+
+# TODOS los encabezados generados tienen que llevar la CPU pedida (Broadway en
+# Wii). Escribe en stdout cuántos revisó.
 check_cpu() {
-    local h; h="$(find "$1" -name generated.h | head -1)"
     local want; want="DOLRECOMP_CPU_$(echo "$cpu" | tr a-z A-Z) 1"
-    if [ -n "$h" ] && ! grep -q "$want" "$h"; then
-        echo "error: $h no dice $want"; exit 1
-    fi
+    local n=0 bad=0 h
+    while IFS= read -r -d '' h; do
+        n=$((n + 1))
+        grep -q "$want" "$h" || { echo "error: $h no dice $want" >&2; bad=1; }
+    done < <(find "$1" -name generated.h -print0)
+    [ $n -gt 0 ] || { echo "error: DolRecomp no generó ningún generated.h en $1" >&2; exit 1; }
+    [ $bad = 0 ] || exit 1
+    echo $n
 }
 kitfp="$(fp "$dolrecomp" "$here/patches/dolrecomp" "$here/kit/pnwii.py" "$here/kit/build-game.sh")"
 
@@ -83,9 +92,14 @@ mkdir -p "$work"
 if [ -f "$src" ]; then
     id="$(head -c 6 "$src")"
     disc="$work/$id/disc"
-    if [ ! -f "$disc/sys/main.dol" ]; then
+    # identidad de la imagen (tamaño, fecha y huella del principio y el final):
+    # otra ISO con el mismo ID no reutiliza la extracción vieja
+    img="$(stat -c '%s %Y' "$src") $(head -c 1048576 "$src" | sha256sum | cut -c1-16) $(tail -c 1048576 "$src" | sha256sum | cut -c1-16)"
+    if [ ! -f "$disc/sys/main.dol" ] || [ "$(cat "$work/$id/disc.manifest" 2>/dev/null)" != "$img" ]; then
         echo ">> extrayendo $src"
+        rm -rf "$disc"
         "$dolrecomp" extract "$src" "$disc"
+        echo "$img" > "$work/$id/disc.manifest"
     fi
 else
     disc="$src"
@@ -104,17 +118,38 @@ mkdir -p "$gen"
 hooks_txt=""
 if [ $runtime_only = 1 ]; then
     [ -d "$gen/dol" ] || { echo "error: --solo-runtime necesita una compilación previa en $gen"; exit 1; }
+    # el C generado tiene que venir de ESTE main.dol
+    if [ -f "$gen/source.dol.sha256" ]; then
+        [ "$(sha256sum < "$disc/sys/main.dol" | cut -c1-64)" = "$(cat "$gen/source.dol.sha256")" ] || {
+            echo "error: el main.dol cambió desde la última compilación; compila sin --solo-runtime"; exit 1; }
+    else
+        echo "   (compilación anterior a 0.2.5: no se puede comprobar que el main.dol sea el mismo)"
+    fi
     echo ">> solo runtime: se reutiliza el C generado en $gen"
 elif [ $wii = 1 ]; then
     db="$here/third_party/totaldb.dsy"
     [ -f "$db" ] || { echo "error: falta $db (firmas de Dolphin): corre kit/fetch-deps.sh"; exit 1; }
     us=""
     for f in "$here"/titles/"$id"/*_symbols.txt; do [ -f "$f" ] && us="$f"; done
-    args=(sigscan "$disc/sys/main.dol" "$db" --conf "$gen/hooks.conf" --hooks "$gen/hooks.txt")
+    # se genera en una carpeta nueva y los dos archivos se publican juntos:
+    # si el escáner falla, no se reutilizan los resultados de una pasada vieja
+    rm -rf "$gen/hooks.new" && mkdir -p "$gen/hooks.new"
+    args=(sigscan "$disc/sys/main.dol" "$db" --conf "$gen/hooks.new/hooks.conf" --hooks "$gen/hooks.new/hooks.txt")
     [ -n "$us" ] && args+=(--us-symbols "$us")
     [ -n "$dmap" ] && args+=(--dolphin-map "$dmap")
     echo ">> buscando funciones del SDK en el DOL"
-    $py "${args[@]}" || echo "   (sigscan avisó de funciones sin encontrar; mira arriba)"
+    rc=0
+    $py "${args[@]}" || rc=$?
+    case $rc in
+        0) ;;
+        3) echo "   (faltan funciones opcionales; mira arriba)" ;;
+        *) echo "error: el escáner de funciones falló (código $rc). ¿Base de firmas dañada? Vuelve a correr kit/fetch-deps.sh"
+           exit 1 ;;
+    esac
+    [ -f "$gen/hooks.new/hooks.conf" ] && [ -f "$gen/hooks.new/hooks.txt" ] || { echo "error: sigscan no dejó sus dos archivos"; exit 1; }
+    mv -f "$gen/hooks.new/hooks.conf" "$gen/hooks.conf"
+    mv -f "$gen/hooks.new/hooks.txt" "$gen/hooks.txt"
+    rmdir "$gen/hooks.new"
     hooks_txt="$gen/hooks.txt"
     # sin OSLink no carga ningún REL y sin KPADRead no hay mando: no tiene
     # sentido pasar horas compilando. PN_ALLOW_MISSING_HOOKS=1 lo permite igual.
@@ -146,15 +181,18 @@ elif [ "$(cat "$gen/dol.stamp" 2>/dev/null)" != "$dolfp" ] || [ ! -d "$gen/dol" 
     else
         DOLRECOMP_DISPATCH_LOOKUP=indexed "$dolrecomp" "${args[@]}" "$disc/sys/main.dol" "$gen/dol.new"
     fi
-    check_cpu "$gen/dol.new"
+    check_cpu "$gen/dol.new" >/dev/null
     sync_tree "$gen/dol.new" "$gen/dol"
+    sha256sum < "$disc/sys/main.dol" | cut -c1-64 > "$gen/source.dol.sha256"
     echo "$dolfp" > "$gen/dol.stamp"
 else
     echo ">> main.dol sin cambios (misma huella): no se recompila"
 fi
 # la carpeta con chunks/ y el encabezado que incluyen
-dolgen="$(dirname "$(find "$gen/dol" -type d -name chunks | head -1)")"
-header="$(sed -n 's/#include "\.\.\/\(.*\)"/\1/p' "$(ls "$dolgen"/chunks/*.c | head -1)" | head -1)"
+dolgen="$(dirname "$(first "$gen/dol" -type d -name chunks)")"
+chunk1="$(first "$dolgen/chunks" -name '*.c')"
+[ -n "$chunk1" ] || { echo "error: no hay código generado en $gen/dol"; exit 1; }
+header="$(sed -n 's/#include "\.\.\/\(.*\)"/\1/p' "$chunk1" | sed -n 1p)"
 
 # ---- 4. RELs (Wii y algunos de GC) ----
 relargs=""
@@ -172,22 +210,33 @@ if [ -n "$rels_src" ] || [ -d "$disc/files/rels" ]; then
         else
             cp -r "$disc/files/rels" "$gen/rels_raw"
         fi
-        reldir="$(dirname "$(find "$gen/rels_raw" -name '*.rel' | head -1)")"
+        reldir="$(dirname "$(first "$gen/rels_raw" -name '*.rel')")"
+        n_in=$(find "$reldir" -maxdepth 1 -name '*.rel' | wc -l)
+        [ "$n_in" -gt 0 ] || { echo "error: no hay RELs en $gen/rels_raw"; exit 1; }
         # todos los RELs a menos de 32 MiB del código del DOL (alcance de un bl)
         relbase="$($py relbase "$disc/sys/main.dol" "$reldir" --align 0x100)"
-        echo ">> DolRecomp: $(find "$reldir" -name '*.rel' | wc -l) RELs en dirección fija desde $relbase"
+        echo ">> DolRecomp: $n_in RELs en dirección fija desde $relbase"
         DOLRECOMP_REL_ALIGN=0x100 DOLRECOMP_DISPATCH_LOOKUP=indexed "$dolrecomp" -j"$jobs" --cpu "$cpu" --rel-base "$relbase" \
             $([ $wii = 1 ] || echo --gamecube) "$reldir" $([ $wii = 1 ] && echo "$id") "$gen/rels_out.new" | tee "$gen/rels.log"
-        check_cpu "$gen/rels_out.new"
-        $py relpack "$gen/rels.log" "$gen/rels.bin"
-        $py relglue "$(dirname "$(find "$gen/rels_out.new" -type d -name chunks | head -1)")/.." "$gen/relglue.new"
+        n_hdr=$(check_cpu "$gen/rels_out.new")
+        rp="$($py relpack "$gen/rels.log" "$gen/rels.bin.new")"; echo "$rp"
+        rg="$($py relglue "$(dirname "$(first "$gen/rels_out.new" -type d -name chunks)")/.." "$gen/relglue.new")"; echo "$rg"
+        # los cuatro recuentos tienen que coincidir antes de gastar horas en ARM64
+        n_pack=$(echo "$rp" | sed -n 's/^relpack: \([0-9]*\) RELs.*/\1/p')
+        n_glue=$(echo "$rg" | sed -n 's/^relglue: \([0-9]*\) RELs.*/\1/p')
+        echo ">> RELs: $n_in de entrada, $n_hdr generados, $n_pack en rels.bin, $n_glue enlazados"
+        if [ "$n_hdr" != "$n_in" ] || [ "$n_pack" != "$n_in" ] || [ "$n_glue" != "$n_in" ]; then
+            echo "error: los recuentos de RELs no coinciden; revisa $gen/rels.log"
+            exit 1
+        fi
+        mv -f "$gen/rels.bin.new" "$gen/rels.bin"
         sync_tree "$gen/rels_out.new" "$gen/rels_out"
         sync_tree "$gen/relglue.new" "$gen/relglue"
         echo "$relfp" > "$gen/rels.stamp"
     else
         echo ">> RELs sin cambios (misma huella): no se recompilan"
     fi
-    reldirs="$(dirname "$(dirname "$(find "$gen/rels_out" -type d -name chunks | head -1)")")"
+    reldirs="$(dirname "$(dirname "$(first "$gen/rels_out" -type d -name chunks)")")"
     relargs="-DPN_REL_DIR=/gen/${reldirs#$gen/} -DPN_REL_GLUE=/gen/relglue"
 fi
 

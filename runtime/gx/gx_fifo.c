@@ -102,10 +102,11 @@ void gx_load_bp(uint32_t value) {
     case 0x20: case 0x21: case 0x59: gx.dirty |= GX_DIRTY_SCISSOR; break;
     case 0x40: case 0x41: case 0x42: case 0x43: gx.dirty |= GX_DIRTY_PE; break;
     case 0x45: gx.draw_done = 1; backend.sync_point(); break;
-    case 0x47:
-    case 0x48:
+    case 0x47: /* PE_TOKEN: solo el valor */
+    case 0x48: /* PE_TOKEN_INT: valor + interrupción si está habilitada */
         gx.pe_token = data & 0xFFFFu;
         gx.token_hit = 1;
+        gx.token_irq = reg == 0x48;
         backend.sync_point();
         break;
     case 0x52: backend.efb_copy(); break;

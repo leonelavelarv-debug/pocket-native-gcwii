@@ -370,6 +370,12 @@ def sigscan(dol, db_path, us_symbols, wanted, out_conf, out_hooks, dolphin_map=N
             if fits(cand):
                 found[w], how[w] = cand, f"desplazamiento {delta:+#x} desde la versión de EE. UU."
                 break
+    # una dirección tiene que caer, alineada, dentro del código del DOL
+    for w in list(found):
+        a = found[w]
+        if a & 3 or not any(sa <= a < sa + len(sd) for sa, sd in secs):
+            print(f"  aviso: {w} en {a:08X} está fuera del código del DOL; se descarta")
+            del found[w]
     with open(out_conf, "w") as f:
         for w in wanted:
             if w in found:
@@ -385,8 +391,12 @@ def sigscan(dol, db_path, us_symbols, wanted, out_conf, out_hooks, dolphin_map=N
     if missing:
         print("  Faltan funciones: en Dolphin, Símbolos > Generar símbolos desde > Base de datos de firmas,"
               " luego Guardar mapa de símbolos, y pasa el .map con --dolphin-map.")
-    return 0 if not missing else 1
+    # 0 = todas, 3 = faltan algunas. Una excepción de Python sale con 1: así el
+    # kit distingue "faltan funciones" de "el escáner falló" (base corrupta...).
+    return 0 if not missing else SIGSCAN_MISSING
 
+
+SIGSCAN_MISSING = 3
 
 WANTED = ["OSLink", "OSLinkFixed", "OSUnlink", "KPADReadEx", "KPADRead", "WPADProbe", "KPADGetMplsStatus", "WPADControlMotor"]
 

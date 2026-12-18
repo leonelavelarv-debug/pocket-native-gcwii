@@ -24,7 +24,7 @@ static size_t delivered;
 static void sink(const uint8_t* p, size_t n) { delivered += n; gx_fifo_feed(p, n); }
 static void sync_point(void) {
     if (gx.draw_done) { gx.draw_done = 0; hw_pe_finish(); }
-    if (gx.token_hit) { gx.token_hit = 0; hw_pe_token((uint16_t)gx.pe_token); }
+    if (gx.token_hit) { gx.token_hit = 0; if (gx.token_irq) hw_pe_token((uint16_t)gx.pe_token); else hw_pe_set_token((uint16_t)gx.pe_token); }
 }
 static CPUState cpu;
 const uint8_t* gx_guest_ptr(uint32_t a) { return pn_host(a & 0x3FFFFFFFu); }
@@ -80,6 +80,19 @@ int main(void) {
     }
     CHECK(delivered == 5);
     CHECK(pn_r16(&cpu, 0xCC00100Eu) == 0x1234); /* PE_TOKEN */
+
+    /* 4) BP 0x47 (PE_TOKEN) solo actualiza el valor; 0x48 además interrumpe */
+    clear_pe(&cpu);
+    pn_w8(&cpu, 0xCC008000u, 0x61);
+    pn_w32(&cpu, 0xCC008000u, 0x47005678u);
+    ppc_memory_fence();
+    CHECK(pn_r16(&cpu, 0xCC00100Eu) == 0x5678);
+    CHECK(!(pn_r16(&cpu, 0xCC00100Au) & 0x4));            /* antes: token "recibido" */
+    CHECK(!(pi_cause() & PI_INT_PE_TOKEN));
+    pn_w8(&cpu, 0xCC008000u, 0x61);
+    pn_w32(&cpu, 0xCC008000u, 0x48009ABCu);
+    ppc_memory_fence();
+    CHECK(pn_r16(&cpu, 0xCC00100Eu) == 0x9ABC && (pi_cause() & PI_INT_PE_TOKEN));
 
     printf("gather pipe: sync %llu, mmio %llu, latencia %llu, entregas %llu\n",
            (unsigned long long)pn_gp_stats.sync, (unsigned long long)pn_gp_stats.mmio,
