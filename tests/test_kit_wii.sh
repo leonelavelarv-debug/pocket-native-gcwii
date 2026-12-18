@@ -10,7 +10,7 @@
 set -u
 root="$1"; drdir="$2"
 t="$(mktemp -d)"
-trap 'rm -rf "$t"' EXIT
+trap '[ -n "${KEEP:-}" ] || rm -rf "$t"' EXIT
 fail() { echo "FALLA: $*"; exit 1; }
 
 # copia mínima del repo (el kit escribe en work/ y out/ junto a sí mismo)
@@ -54,6 +54,9 @@ kit="$t/repo/kit/build-game.sh"
 grep -q ">> RELs: 636 de entrada, 636 generados, 636 en rels.bin, 636 enlazados" "$t/1.log" || { grep ">> RELs" "$t/1.log"; fail "recuentos"; }
 grep -q "^docker run" "$t/docker.log" || fail "no llegó a Docker"
 [ -f "$t/repo/out/ports/pocketnative-gcw/data/PNTW01/rels.bin" ] || fail "rels.bin sin empaquetar"
+grep -q ">> fuentes generadas: [1-9][0-9]* del DOL, 636 de RELs" "$t/1.log" || { grep ">> fuentes" "$t/1.log"; fail "lista de fuentes"; }
+[ "$(grep -c '^/gen/relglue/' "$t/repo/work/PNTW01/recomp/sources.txt")" = 637 ] || fail "enlaces de RELs en la lista"
+grep -q -- "-DPN_SOURCE_LIST=/gen/sources.txt" "$t/docker.log" || fail "CMake no recibe la lista"
 echo "1: 636 RELs generados, empaquetados y en Docker"
 
 # 2

@@ -313,9 +313,21 @@ docker image inspect pn-gcw-arm64 >/dev/null 2>&1 ||
     docker build --platform linux/arm64 -t pn-gcw-arm64 -f "$here/kit/docker/Dockerfile.arm64" "$here/kit/docker"
 fast=ON
 [ -f "$here/titles/$id/profile.conf" ] && grep -q '^float_exact *= *1' "$here/titles/$id/profile.conf" && fast=OFF
+# Lista exacta de fuentes generadas (rutas dentro de Docker). CMake la lee en
+# vez de buscar con GLOB sobre el montaje de C:, que una vez volvió vacío.
+{
+    find "$dolgen/chunks" -name '*.c'
+    if [ -n "$relargs" ]; then
+        find "$reldirs" -path '*/chunks/*.c'
+        find "$gen/relglue" -maxdepth 1 -name '*.c'
+    fi
+} | LC_ALL=C sort | sed "s|^$gen/|/gen/|" > "$gen/sources.txt"
+n_src_dol=$(grep -c "^/gen/${dolgen#$gen/}/chunks/" "$gen/sources.txt" || true)
+n_src_rel=$(grep -c '/chunks/' "$gen/sources.txt" || true); n_src_rel=$((n_src_rel - n_src_dol))
+echo ">> fuentes generadas: $n_src_dol del DOL, $n_src_rel de RELs"
 docker run --rm --init --platform linux/arm64 -v "$here:/src" -v "$gen:/gen" pn-gcw-arm64 bash -c "
     cmake -S /src -B /src/build-$id -G Ninja -DPN_TARGET=h700 -DPN_GAME_DIR=/gen/${dolgen#$gen/} \
-          -DPN_GAME_HEADER=$header $relargs \
+          -DPN_GAME_HEADER=$header $relargs -DPN_SOURCE_LIST=/gen/sources.txt \
           -DPN_FAST_FLOAT=$fast -DPN_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release &&
     cmake --build /src/build-$id -j$jobs && strip /src/build-$id/pocket-native-gcw"
 

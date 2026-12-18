@@ -21,6 +21,10 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.7: el kit pasa a CMake la lista exacta de fuentes generadas (`sources.txt`) y CMake
+  se detiene si falta código del DOL o de los RELs. Un `file(GLOB)` sobre C: dentro de Docker
+  Desktop volvió vacío y la compilación solo falló al enlazar. Incluye las correcciones de la
+  cuarta auditoría (rama `fix/auditoria-026`)
 - [x] 0.2.6: tercera auditoría (docs/AUDITORIA-0.2.6.md): dcbst/dcbf/dcbi/icbi ya no caen en
   0x700, despachador con código reescrito, manifiesto del kit, reenlace idempotente, GX en
   RELs, NAND con reintento parcial, paleta C14X2, tabla de programas, audio y concurrencia
