@@ -18,8 +18,14 @@ git submodule update --init --depth 1
 for p in "$here"/patches/dolrecomp/*.patch; do
     if git apply --check "$p" 2>/dev/null; then
         git apply "$p" && echo "parche aplicado: $(basename "$p")"
+    elif git apply -R --check "$p" 2>/dev/null; then
+        echo "parche ya aplicado: $(basename "$p")"
+    elif [[ $(basename "$p") == 0002-* ]] && git apply -R --check "$here"/patches/dolrecomp/0004-*.patch 2>/dev/null; then
+        # 0004 modifica la tabla introducida por 0002.
+        grep -q 'if (is_host_hook(insts' src/backend/emitter.c || exit 1
     else
-        echo "parche ya aplicado o no aplica: $(basename "$p")"
+        echo "error: revisa el parche $(basename "$p") y el estado de DolRecomp" >&2
+        exit 1
     fi
 done
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release >/dev/null

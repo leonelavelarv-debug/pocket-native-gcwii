@@ -1,0 +1,88 @@
+diff --git a/src/app/main.c b/src/app/main.c
+index 3805129..20c501b 100644
+--- a/src/app/main.c
++++ b/src/app/main.c
+@@ -28,4 +28,8 @@ int main(int argc, char** argv) {
+         return run_setup() ? 0 : 1;
+
++    /* Finish initialization before any code generation worker starts. */
++    if (!emit_load_host_hooks())
++        return 1;
++
+     const char* input_path  = opts.input_path;
+     const char* title_id_arg = opts.title_id_arg;
+diff --git a/src/backend/emitter.c b/src/backend/emitter.c
+index 8b0fbad..0226066 100644
+--- a/src/backend/emitter.c
++++ b/src/backend/emitter.c
+@@ -1917,5 +1917,4 @@ static void emit_counted_loop(FILE* out, const PPCInst* insts,
+ static u32* g_host_hooks;
+ static u32 g_host_hook_count;
+-static int g_host_hooks_loaded;
+
+ static int host_hook_compare(const void* a, const void* b) {
+@@ -1924,13 +1923,12 @@ static int host_hook_compare(const void* a, const void* b) {
+ }
+
+-static void host_hooks_load(void) {
+-    g_host_hooks_loaded = 1;
++bool emit_load_host_hooks(void) {
+     const char* path = getenv("DOLRECOMP_HOST_HOOKS");
+     if (!path || !path[0])
+-        return;
++        return true;
+     FILE* f = fopen(path, "r");
+     if (!f) {
+-        fprintf(stderr, "warning: cannot open DOLRECOMP_HOST_HOOKS '%s'\n", path);
+-        return;
++        perror(path);
++        return false;
+     }
+     char line[128];
+@@ -1938,20 +1936,27 @@ static void host_hooks_load(void) {
+         char* end = NULL;
+         unsigned long v = strtoul(line, &end, 16);
+-        if (end == line)
+-            continue;
++        if (end == line || v > UINT32_MAX || (v & 3u)) {
++            fprintf(stderr, "error: invalid host hook in %s\n", path);
++            fclose(f);
++            return false;
++        }
+         u32* grown = (u32*)realloc(g_host_hooks, (g_host_hook_count + 1u) * sizeof(u32));
+-        if (!grown)
+-            break;
++        if (!grown) {
++            fclose(f);
++            return false;
++        }
+         g_host_hooks = grown;
+         g_host_hooks[g_host_hook_count++] = (u32)v;
+     }
+-    fclose(f);
+-    qsort(g_host_hooks, g_host_hook_count, sizeof(u32), host_hook_compare);
+-    printf("  host hooks: %u\n", g_host_hook_count);
++    int failed = ferror(f);
++    if (fclose(f) || failed)
++        return false;
++    if (g_host_hook_count > 1)
++        qsort(g_host_hooks, g_host_hook_count, sizeof(u32), host_hook_compare);
++    printf("  host hooks: %u (preloaded)\n", g_host_hook_count);
++    return true;
+ }
+
+ static bool is_host_hook(u32 address) {
+-    if (!g_host_hooks_loaded)
+-        host_hooks_load();
+     u32 lo = 0, hi = g_host_hook_count;
+     while (lo < hi) {
+diff --git a/src/backend/emitter.h b/src/backend/emitter.h
+index 39d8f3c..6526532 100644
+--- a/src/backend/emitter.h
++++ b/src/backend/emitter.h
+@@ -15,4 +15,5 @@ typedef enum {
+
+ // emit the boilerplate header (includes, typedefs, etc)
++bool emit_load_host_hooks(void);
+ void emit_header(FILE* out);
+ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu);

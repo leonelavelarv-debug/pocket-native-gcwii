@@ -126,4 +126,13 @@ mv "$t/disc/files/rels" "$t/rels.aparte"
 "$kit" "$t/disc" -j 2 --dolphin-map "$t/good.map" > "$t/9.log" 2>&1 || { tail -5 "$t/9.log"; fail "pasada sin RELs"; }
 [ ! -e "$pkg/rels.bin" ] || fail "quedó el rels.bin de antes en el paquete"
 echo "9: sin RELs no queda un rels.bin viejo"
+# El manifiesto y hooks.txt son válidos, pero el emisor omitió KPADRead.
+gen="$t/repo/work/PNTW01/recomp"
+chunk=$(find "$gen/dol" -name 'chunk*.c' -print -quit)
+sed -i '/if (dolrecomp_host_hook(ctx, 0x80003104u))/d' "$chunk"
+if "$kit" "$t/disc" -j 2 --solo-runtime > "$t/10a.log" 2>&1; then fail "aceptó C sin KPADRead"; fi
+grep -q "KPADRead llamadas=0" "$t/10a.log" || fail "no identificó el gancho perdido"
+"$kit" "$t/disc" -j 8 --dolphin-map "$t/good.map" > "$t/10b.log" 2>&1 || fail "no reparó el C incompleto"
+grep -q 'if (dolrecomp_host_hook(ctx, 0x80003104u))' "$chunk" || fail "no repuso la llamada"
+echo "10: la verificación de llamadas detecta y repara el C incompleto"
 echo "kit_wii: OK"

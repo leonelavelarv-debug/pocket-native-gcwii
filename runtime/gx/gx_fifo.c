@@ -112,6 +112,10 @@ void gx_load_bp(uint32_t value) {
         break;
     case 0x52: backend.efb_copy(); break;
     case 0x65: tlut_load(); break;
+    case 0x66: /* TEXINVALIDATE: cada escritura cuenta, aunque se repita */
+        gx.tex_gen++;
+        gx.dirty |= GX_DIRTY_TEXTURES;
+        break;
     default:
         if ((reg >= 0x28 && reg <= 0x2F) || (reg >= 0xC0 && reg <= 0xFD) || (reg >= 0x10 && reg <= 0x1F))
             gx.dirty |= GX_DIRTY_TEV;

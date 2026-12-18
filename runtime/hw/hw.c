@@ -50,32 +50,54 @@ static s64 last_slice;
 static uint64_t next_vi, vi_period;
 static uint64_t next_ai;         /* fin del DMA de audio en curso */
 static uint64_t ai_period;
-static int32_t dec_value;
+static uint32_t dec_value;
 static int dec_armed;
 static uint64_t dec_set_at;
 static uint32_t spr_store[1024];
 #define TB_DIV 12u /* timebase = bus/4: 486/12 = 40.5 MHz, 729/12 = 60.75 MHz */
 
-static uint32_t dec_now(void) { return (uint32_t)(dec_value - (int32_t)((cycles - dec_set_at) / TB_DIV)); }
+/* Contar también el tramo ya consumido en la rebanada en curso. Usar
+ * aritmética sin signo para el paso por 0 y el desbordamiento del DEC. */
+static uint64_t current_cycles(const CPUState* c) {
+    return last_slice > 0 && c->downcount < last_slice ?
+        cycles + (uint64_t)(last_slice - c->downcount) : cycles;
+}
+static uint32_t dec_at(uint64_t when) {
+    return dec_value - (uint32_t)((when - dec_set_at) / TB_DIV);
+}
+static uint64_t dec_deadline(void) {
+    return dec_set_at + ((uint64_t)dec_value + 1u) * TB_DIV;
+}
 
 static u32 spr_read(CPUState* c, u16 spr, u32 cia) {
-    (void)c; (void)cia;
-    if (spr == 22) return dec_now();
+    (void)cia;
+    if (spr == 22) return dec_at(current_cycles(c));
+    if (spr == 287) return cfg.wii ? 0x00087102u : PPC_GEKKO_PVR;
     return spr_store[spr & 1023];
 }
 static void spr_write(CPUState* c, u16 spr, u32 v, u32 cia) {
-    (void)c; (void)cia;
-    if (spr == 22) { dec_value = (int32_t)v; dec_set_at = cycles; dec_armed = 1; }
+    (void)cia;
+    if (spr == 22) {
+        dec_value = v;
+        dec_set_at = current_cycles(c);
+        dec_armed = 1;
+        /* Acortar también la rebanada actual, conservando los ciclos usados. */
+        s64 left = (v & 0x80000000u) ? 0 : (s64)(dec_deadline() - dec_set_at);
+        if (last_slice > 0 && c->downcount > left) {
+            last_slice -= c->downcount - left;
+            c->downcount = left;
+        }
+    }
     spr_store[spr & 1023] = v;
 }
 
 s64 pn_events_slice(void) {
     uint64_t next = next_vi;
     if (next_ai && next_ai < next) next = next_ai;
-    /* el decrementador: cuántos ciclos hasta que cruce cero */
-    int32_t d = (int32_t)dec_now();
-    if (d > 0) {
-        uint64_t at = cycles + (uint64_t)d * TB_DIV;
+    /* La alarma se activa al pasar de cero a -1. Con EE apagado no
+     * girar de ciclo en ciclo mientras espera una interrupción pendiente. */
+    if (dec_armed && !(dec_at(cycles) & 0x80000000u)) {
+        uint64_t at = dec_deadline();
         if (at < next) next = at;
     }
     s64 s = next > cycles ? (s64)(next - cycles) : 1;
@@ -143,6 +165,7 @@ static uint64_t tb_offset, tb_last;
 
 void pn_events_advance(CPUState* ctx) {
     s64 used = last_slice - ctx->downcount;
+    last_slice = 0;
     uint64_t before = cycles;
     cycles += (uint64_t)(used > 0 ? used : 0);
     if (ctx->timebase != tb_last) tb_offset = ctx->timebase - before / TB_DIV;
@@ -170,7 +193,7 @@ void pn_events_advance(CPUState* ctx) {
     uint32_t mask = rd32(B_PI, 0x04);
     if (atomic_load(&pi_cause) & mask) {
         ppc_take_exception(ctx, EXC_EXTERNAL, 0x500, ctx->pc, 0);
-    } else if ((int32_t)dec_now() < 0 && dec_armed) {
+    } else if (dec_armed && (dec_at(cycles) & 0x80000000u)) {
         /* una sola vez por cruce: se rearma cuando el SO vuelva a escribir DEC */
         dec_armed = 0;
         ppc_take_exception(ctx, EXC_DECREMENTER, 0x900, ctx->pc, 0);
@@ -506,6 +529,9 @@ void hw_init(const PnHwConfig* c, CPUState* ctx) {
     vi_frame_start = 0;
     vi_fired = 0;
     next_ai = 0;
+    memset(spr_store, 0, sizeof spr_store);
+    last_slice = 0;
+    dec_armed = 0;
     dec_value = 0x7FFFFFFF;
     dec_set_at = 0;
     atomic_store(&pi_cause, 0);

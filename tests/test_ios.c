@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { failures++; fprintf(stderr, "FALLA %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -42,6 +43,78 @@ static int32_t ipc(void) {
     return (int32_t)R(REQ + 4);
 }
 static void put_str(uint32_t a, const char* s) { memcpy(pn_host(a), s, strlen(s) + 1); }
+
+static int ipc_open(const char* path) {
+    put_str(0x10105300u, path);
+    W(REQ, 1); W(REQ + 12, 0x10105300u); W(REQ + 16, 3);
+    return ipc();
+}
+static int ipc_write(int fd, unsigned n) {
+    put_str(0x10106100u, "PROGRESO");
+    W(REQ, 4); W(REQ + 8, fd); W(REQ + 12, 0x10106100u); W(REQ + 16, n);
+    return ipc();
+}
+static int ipc_close(int fd) {
+    W(REQ, 2); W(REQ + 8, fd);
+    return ipc();
+}
+static void test_recovery(void) {
+    const char* mark = "/tmp/pn_nand/tmp/save.tmp.pnbad";
+    const char* tmp = "/tmp/pn_nand/tmp/save.tmp";
+    const char* dst = "/tmp/pn_nand/tmp/save.dat";
+    struct rlimit old, lim;
+    CHECK(!getrlimit(RLIMIT_FSIZE, &old));
+    lim = old;
+    lim.rlim_cur = 2;
+    signal(SIGXFSZ, SIG_IGN);
+    for (int i = 0; i < 4; i++) {
+        FILE* f = fopen(dst, "wb");
+        CHECK(f != NULL);
+        if (!f) return;
+        fputs("ANTERIOR", f); fclose(f);
+        f = fopen(tmp, "wb");
+        CHECK(f != NULL);
+        if (!f) return;
+        fclose(f);
+        unlink(mark);
+        ios_init("/tmp/pn_nand", "SOUP01", 4);
+        int stale = i == 1 ? ipc_open("/tmp/save.tmp") : -1;
+        int fd = ipc_open("/tmp/save.tmp");
+        CHECK(fd >= 0);
+        if (i == 2) CHECK(mkdir(mark, 0755) == 0); /* no se puede reservar la marca */
+        CHECK(!setrlimit(RLIMIT_FSIZE, &lim));
+        CHECK(ipc_write(fd, 8) == -108);
+        if (i != 0) CHECK(!setrlimit(RLIMIT_FSIZE, &old));
+        CHECK(ipc_close(fd) == -108);
+        CHECK(!setrlimit(RLIMIT_FSIZE, &old));
+        if (i == 1) { /* otro descriptor ya abierto al fallar */
+            CHECK(stale >= 0 && ipc_write(stale, 1) == -108);
+            CHECK(ipc_close(stale) == -108);
+        } else if (i == 2) {
+            struct stat st;
+            CHECK(!stat(tmp, &st) && st.st_size == 0);
+        } else {
+            if (i == 3) { /* dos números válidos pero sin terminador */
+                f = fopen(mark, "w");
+                CHECK(f != NULL);
+                if (f) { fputs("0 2", f); fclose(f); }
+            }
+            ios_init("/tmp/pn_nand", "SOUP01", 4);
+            fd = ipc_open("/tmp/save.tmp");
+            CHECK(fd >= 0 && ipc_write(fd, 2) == 2 && ipc_close(fd) == 0);
+        }
+        int fs = ipc_open("/dev/fs");
+        put_str(0x10104100u, "/tmp/save.tmp");
+        put_str(0x10104140u, "/tmp/save.dat");
+        W(REQ, 6); W(REQ + 8, fs); W(REQ + 12, 8); W(REQ + 16, 0x10104100u); W(REQ + 20, 128);
+        CHECK(ipc() == -108);
+        f = fopen(dst, "rb");
+        char data[9] = {0};
+        CHECK(f && fread(data, 1, 9, f) == 8 && !memcmp(data, "ANTERIOR", 8));
+        if (f) fclose(f);
+        if (i == 2) CHECK(rmdir(mark) == 0);
+    }
+}
 
 int main(void) {
     if (system("rm -rf /tmp/pn_nand") != 0) return 2;
@@ -251,6 +324,7 @@ int main(void) {
     ios_tick();
     CHECK(!(ios_hw_read(0x04, 4) & 4));
 
+    test_recovery();
     pn_mem_shutdown();
     if (failures) return 1;
     puts("IOS HLE: IPC, /dev/di, NAND, SYSCONF, /dev/es OK");

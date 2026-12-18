@@ -13,6 +13,7 @@
 GPL-3.0-or-later. No trae datos de ningún juego: todo se lee de tu disco.
 """
 import argparse
+from collections import Counter
 import re
 import struct
 import sys
@@ -426,6 +427,34 @@ SIGSCAN_MISSING = 3
 WANTED = ["OSLink", "OSLinkFixed", "OSUnlink", "KPADReadEx", "KPADRead", "WPADProbe", "KPADGetMplsStatus", "WPADControlMotor"]
 
 
+def check_hooks(directory, dol):
+    """Contrastar las firmas y las llamadas emitidas antes de publicar el DOL."""
+    root = Path(directory)
+    try:
+        required = {int(line, 16) for line in (root / "hooks.txt").read_text().splitlines() if line.strip()}
+        names = {int(addr, 16): name for name, addr in
+                 (line.split() for line in (root / "hooks.conf").read_text().splitlines() if line.strip())}
+    except (OSError, ValueError) as e:
+        sys.exit(f"error: archivos de ganchos incompletos ({e})")
+    if required != names.keys():
+        sys.exit("error: hooks.txt y hooks.conf no coinciden")
+    calls = Counter()
+    call = re.compile(rb"if\s*\(\s*dolrecomp_host_hook\s*\(\s*ctx\s*,\s*0x([0-9a-fA-F]+)u\s*\)")
+    chunks = list(Path(dol).rglob("chunks/*.c"))
+    if not chunks:
+        sys.exit("error: faltan los bloques C del DOL")
+    for chunk in chunks:
+        data = chunk.read_bytes()
+        if b"dolrecomp_host_hook" in data:
+            calls.update(int(addr, 16) for addr in call.findall(data))
+    if calls != Counter(required):
+        for addr in sorted(required.union(calls)):
+            if calls[addr] != int(addr in required):
+                print(f"  {addr:08X} {names.get(addr, '?')} llamadas={calls[addr]}", file=sys.stderr)
+        sys.exit("error: los ganchos del C generado no coinciden. Regenera el DOL sin --solo-runtime")
+    print(f">> ganchos verificados en el C del DOL: {len(required)}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -434,12 +463,15 @@ def main():
     a = sub.add_parser("relglue"); a.add_argument("generated_rels"); a.add_argument("out_dir")
     a = sub.add_parser("relids"); a.add_argument("src")
     a = sub.add_parser("relbase"); a.add_argument("dol"); a.add_argument("rel_dir"); a.add_argument("--align", default="0x100")
+    a = sub.add_parser("checkhooks"); a.add_argument("directory"); a.add_argument("dol")
     a = sub.add_parser("sigscan")
     a.add_argument("dol"); a.add_argument("db"); a.add_argument("--us-symbols"); a.add_argument("--dolphin-map")
     a.add_argument("--conf", required=True); a.add_argument("--hooks", required=True)
     a.add_argument("--want", default=",".join(WANTED))
     args = ap.parse_args()
-    if args.cmd == "u8":
+    if args.cmd == "checkhooks":
+        check_hooks(args.directory, args.dol)
+    elif args.cmd == "u8":
         u8_extract(args.arc, args.out)
     elif args.cmd == "relpack":
         relpack(args.dolrecomp_log, args.out)

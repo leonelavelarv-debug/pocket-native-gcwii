@@ -20,6 +20,7 @@
 #include "pn_run.h"
 #include "pn_run_ext.h"
 #include "pn_mem.h"
+#include "pn_gp.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,7 +72,7 @@ static u64 window_hash(const u8* p) {
     return h;
 }
 
-typedef struct { u64 hash; u32 addr; } AliasEntry;
+typedef struct { u64 hash; u32 addr, section; } AliasEntry;
 static AliasEntry* alias_index;
 static u32 alias_count;
 
@@ -87,6 +88,7 @@ static int alias_cmp(const void* a, const void* b) {
 static PnTextSection text_secs[8];
 static unsigned text_nsecs;
 void pn_run_set_text_sections(const PnTextSection* sec, unsigned n) {
+    pn_lookup_flush();
     text_nsecs = 0;
     for (unsigned i = 0; i < n && text_nsecs < 8; i++)
         if (sec[i].data && sec[i].size >= ALIAS_WORDS * 4u) text_secs[text_nsecs++] = sec[i];
@@ -115,6 +117,7 @@ static void alias_build(const PnGame* game) {
         u32 m = secs[k].size / 4u - ALIAS_WORDS + 1u;
         for (u32 i = 0; i < m; i++) {
             alias_index[j].hash = window_hash(secs[k].data + i * 4u);
+            alias_index[j].section = k;
             alias_index[j].addr = secs[k].addr + i * 4u;
             j++;
         }
@@ -123,24 +126,55 @@ static void alias_build(const PnGame* game) {
     alias_count = j;
 }
 
-static int alias_find(const PnGame* game, u32 pc, u32* original) {
+/* No leer fuera de la región invitada al distinguir prólogos repetidos. */
+static int alias_readable(u32 pc, u32 len) {
+    u32 a = pc & PN_CANON_MASK;
+    if (a < PN_MEM1_SIZE) return len <= PN_MEM1_SIZE - a;
+    if (pn_mem.mem2 && a - 0x10000000u < PN_MEM2_SIZE)
+        return len <= PN_MEM2_SIZE - (a - 0x10000000u);
+    if (a - PN_L2C_BASE < PN_L2C_SIZE) return len <= PN_L2C_SIZE - (a - PN_L2C_BASE);
+    return pn_mem_extra_contains(a, len);
+}
+
+static int alias_find(const PnGame* game, u32 pc, u32* original, u64* key) {
+    const u32 prefix = ALIAS_WORDS * 4u;
+    if ((pc & 3u) || PN_IS_MMIO(pc) || !alias_readable(pc, prefix)) return 0;
     alias_build(game);
-    if (!alias_index || PN_IS_MMIO(pc)) return 0;
-    u64 h = window_hash(pn_host(pc));
+    if (!alias_index) return 0;
+    const u8* copy = pn_host(pc);
+    u64 h = window_hash(copy);
     u32 lo = 0, hi = alias_count;
     while (lo < hi) {
         u32 mid = lo + (hi - lo) / 2u;
         if (alias_index[mid].hash < h) lo = mid + 1u; else hi = mid;
     }
-    for (; lo < alias_count && alias_index[lo].hash == h; lo++) {
-        u32 addr = alias_index[lo].addr;
-        if (addr == pc) continue;
-        if (game->find(addr)) {
-            *original = addr;
+    PnTextSection legacy = {game->text_base, game->text_size, game->text};
+    u32 first = lo, last = lo;
+    while (last < alias_count && alias_index[last].hash == h) last++;
+    /* Solo se cachea un prefijo único. Si se repite, la palabra decisiva
+     * puede cambiar sin cambiar el hash de los primeros 32 bytes. */
+    for (u32 len = prefix; len <= 256u && alias_readable(pc, len); len += 4u) {
+        u32 matches = 0;
+        for (u32 i = first; i < last; i++) {
+            const AliasEntry* e = &alias_index[i];
+            if (e->addr == pc || !game->find(e->addr)) continue;
+            const PnTextSection* sec = text_nsecs ? &text_secs[e->section] : &legacy;
+            u32 off = e->addr - sec->addr, left = sec->size - off;
+            if (memcmp(sec->data + off, copy, left < len ? left : len)) continue;
+            if (left < len) return 0; /* candidato truncado: no se puede descartar */
+            *original = e->addr;
+            if (++matches == 2) break;
+        }
+        if (!matches) return 0;
+        if (matches == 1) {
+            *key = len == prefix ? (h | 1u) : 0;
             return 1;
         }
+        /* No decidir por los datos que siguen a un retorno. */
+        for (u32 k = len == prefix ? 0 : len - 4u; k < len; k += 4u)
+            if (read_be(copy + k) == 0x4E800020u) return 0;
     }
-    return 0;
+    return 0; /* ambigüedad: registrar el fallo en vez de elegir al azar */
 }
 
 /* ---- búsqueda ---------------------------------------------------------- */
@@ -166,11 +200,11 @@ static PnFunction resolve(const PnGame* game, u32 pc, u32* run_pc) {
     u64 ahash = 0;
     if (!fn) {
         u32 original;
-        if (alias_find(game, target, &original)) {
+        if (alias_find(game, target, &original, &ahash)) {
             fn = game->find(original);
-            ahash = window_hash(pn_host(target)) | 1u; /* nunca 0 */
             target = original;
             pn_run_stats.alias_hits++;
+            if (!ahash) { *run_pc = target; return fn; }
         }
     }
     if (fn) {
@@ -190,9 +224,6 @@ PnRunResult pn_run(CPUState* ctx, const PnGame* game, volatile int* quit) {
             pn_events_advance(ctx); /* puede poner una interrupción */
             ctx->downcount = pn_events_slice();
         }
-        /* una excepción ya dejó pc en su vector; solo se limpia la marca */
-        ctx->exception = 0;
-
         u32 run_pc;
         PnFunction fn = resolve(game, ctx->pc, &run_pc);
         pn_run_stats.dispatches++;
@@ -203,7 +234,7 @@ PnRunResult pn_run(CPUState* ctx, const PnGame* game, volatile int* quit) {
                 for (int i = 0; i < 4; i++) w[i] = read_be(pn_host(ctx->pc + 4u * (u32)i));
             fprintf(stderr, "pn_run: sin código en %08X (lr %08X) [%08X %08X %08X %08X]\n",
                     ctx->pc, ctx->lr, w[0], w[1], w[2], w[3]);
-            if (ctx->pc < 0x2000u && !(ctx->pc & 0xFFu)) {
+            if (ctx->exception) {
                 /* un vector de excepción: lo útil es DÓNDE saltó y con qué instrucción */
                 u32 insn = PN_IS_MMIO(ctx->srr0) ? 0 : read_be(pn_host(ctx->srr0));
                 fprintf(stderr, "pn_run: excepción %04X: SRR0 %08X SRR1 %08X instrucción %08X\n",
@@ -215,6 +246,9 @@ PnRunResult pn_run(CPUState* ctx, const PnGame* game, volatile int* quit) {
             }
             return PN_RUN_MISS;
         }
+        /* Solo consumir la excepción si hay código para su vector.
+         * Un MISS conserva la causa real para el diagnóstico del frontal. */
+        ctx->exception = 0;
         ctx->pc = run_pc;
         s64 before = ctx->downcount;
         fn(ctx);

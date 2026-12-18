@@ -244,10 +244,13 @@ static int cpu_thread(void* arg) {
     (void)arg;
     PnRunResult r = pn_run(&cpu, &game, &quit);
     if (r == PN_RUN_MISS) {
-        if (cpu.pc < 0x2000u && !(cpu.pc & 0xFFu)) {
+        if (cpu.exception) {
             fprintf(stderr, "el juego saltó al vector de excepción %04X desde %08X (ver la línea pn_run de arriba)\n",
                     (unsigned)cpu.pc, (unsigned)cpu.srr0);
             exit_status = 6;
+        } else if (!cpu.pc) {
+            fprintf(stderr, "salto o retorno a dirección cero (LR %08X)\n", (unsigned)cpu.lr);
+            exit_status = 3;
         } else {
             fprintf(stderr, "el juego llegó a código sin recompilar en %08X; ver misses.txt\n", (unsigned)cpu.pc);
             exit_status = 3;

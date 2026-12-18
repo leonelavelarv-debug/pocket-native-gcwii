@@ -64,7 +64,7 @@ int ios_irq_pending(void) { return (irq_flag & irq_mask & IRQ_IPC) != 0; }
 /* ---- descriptores -------------------------------------------------------------- */
 enum { D_FREE, D_DI, D_FS, D_ES, D_STM_IMM, D_STM_EVT, D_NULL_HOLD, D_FILE };
 typedef struct Fd {
-    int kind; FILE* f; char host[1200]; long size; int written, error;
+    int kind; FILE* f; char host[1200]; long size; int written, error, stale;
     int bad; uint32_t bad_from, bad_to, covered; /* tramo fallido pendiente y cuánto se rehízo */
 } Fd;
 
@@ -79,32 +79,48 @@ typedef struct Fd {
  * tiene límite de entradas. ReadDir no la enseña al juego. */
 #define BAD_SUFFIX ".pnbad"
 static void bad_path(const char* host, char* out, size_t n) { snprintf(out, n, "%s" BAD_SUFFIX, host); }
+static int sync_parent(const char* file);
 static int bad_load(const char* host, uint32_t* from, uint32_t* to) {
-    char bp[1300];
+    char bp[1300], line[48], canonical[48];
     bad_path(host, bp, sizeof bp);
     FILE* f = fopen(bp, "r");
-    if (!f) return 0;
-    unsigned a = 0, b = 0xFFFFFFFFu;
-    int n = fscanf(f, "%u %u", &a, &b);
-    fclose(f);
-    *from = a;
-    *to = n == 2 ? b : 0xFFFFFFFFu; /* ilegible: todo el archivo */
+    *from = 0;
+    *to = UINT32_MAX; /* estado desconocido: solo se recupera al recrear */
+    if (!f) return errno != ENOENT;
+    size_t n = fread(line, 1, sizeof line - 1, f);
+    int complete = !ferror(f) && feof(f);
+    line[n] = 0;
+    if (fclose(f)) complete = 0;
+    unsigned long long a, b;
+    /* Incluso "0 1" puede ser la escritura cortada de "0 1024\n". */
+    if (complete && sscanf(line, "%10llu %10llu", &a, &b) == 2 &&
+        a < b && b < UINT32_MAX &&
+        snprintf(canonical, sizeof canonical, "%llu %llu\n", a, b) == (int)n &&
+        !memcmp(line, canonical, n)) {
+        *from = (uint32_t)a;
+        *to = (uint32_t)b;
+    }
     return 1;
 }
-static void bad_store(const char* host, int bad, uint32_t from, uint32_t to) {
+
+/* Antes de tocar los datos dejar una marca de transacción en curso. Si se
+ * corta la corriente, un archivo vacío o una línea sin terminar NO demuestra
+ * cuánto faltaba. La longitud del temporal puede estar truncada también. */
+static int bad_store(const char* host, int bad, uint32_t from, uint32_t to) {
     char bp[1300];
     bad_path(host, bp, sizeof bp);
-    if (!bad) { remove(bp); return; }
+    if (!bad) {
+        if (unlink(bp)) return errno == ENOENT;
+        return sync_parent(bp);
+    }
     FILE* f = fopen(bp, "w");
-    if (!f) return;
-    fprintf(f, "%u %u\n", from, to);
-    fflush(f);
-    fsync(fileno(f));
-    fclose(f);
+    if (!f) return 0;
+    int ok = to == UINT32_MAX || fprintf(f, "%u %u\n", from, to) > 0;
+    if (fflush(f) || fsync(fileno(f))) ok = 0;
+    if (fclose(f)) ok = 0;
+    return sync_parent(bp) && ok;
 }
-/* Copia en memoria del tramo exacto (la de disco puede no caber con la SD
- * llena). Si tras reiniciar el tramo es ilegible, basta con rehacer el
- * archivo entero desde el inicio hasta su tamaño. */
+/* La memoria conserva el intervalo exacto si solo cupo parte de la marca. */
 #define BAD_MEM 32
 static struct { char host[1200]; uint32_t from, to; int used; } bad_mem[BAD_MEM];
 static void bad_mem_set(const char* host, int bad, uint32_t from, uint32_t to) {
@@ -123,9 +139,11 @@ static int bad_get(const char* host, uint32_t* from, uint32_t* to) {
         if (bad_mem[i].used && strcmp(bad_mem[i].host, host) == 0) { *from = bad_mem[i].from; *to = bad_mem[i].to; return 1; }
     return bad_load(host, from, to);
 }
-static void bad_mark(const char* host, int bad, uint32_t from, uint32_t to) {
-    bad_mem_set(host, bad, from, to);
-    bad_store(host, bad, from, to);
+static int bad_mark(const char* host, int bad, uint32_t from, uint32_t to) {
+    int ok = bad_store(host, bad, from, to);
+    if (!ok && !bad) bad_mem_set(host, 1, 0, UINT32_MAX);
+    else bad_mem_set(host, bad, from, to);
+    return ok;
 }
 static int poison_has(const char* host) { uint32_t a, b; return bad_get(host, &a, &b); }
 static int ends_with(const char* s, const char* suf) {
@@ -135,13 +153,29 @@ static int ends_with(const char* s, const char* suf) {
 
 static Fd fds[32];
 
+/* IPC se procesa en serie. Solo un descriptor puede validar cada operación
+ * de escritura. Una apertura anterior a un fallo pierde ese derecho. */
+static int other_writer(const char* path, const Fd* self) {
+    for (int i = 0; i < 32; i++) {
+        Fd* f = &fds[i];
+        if (f != self && f->kind == D_FILE && f->written && !strcmp(path, f->host)) return 1;
+    }
+    return 0;
+}
+static void retire_others(const char* path, const Fd* self) {
+    for (int i = 0; i < 32; i++) {
+        Fd* f = &fds[i];
+        if (f != self && f->kind == D_FILE && !strcmp(path, f->host)) f->stale = 1;
+    }
+}
+
 static int new_fd(int kind) {
     for (int i = 0; i < 32; i++) if (fds[i].kind == D_FREE) { memset(&fds[i], 0, sizeof fds[i]); fds[i].kind = kind; return i; }
     return -22; /* IPC_EMAX */
 }
 
 static int nand_path(const char* guest, char* host, size_t cap) {
-    if (guest[0] != '/' || strstr(guest, "..")) return -1;
+    if (guest[0] != '/' || strstr(guest, "..") || ends_with(guest, BAD_SUFFIX)) return -1;
     snprintf(host, cap, "%s%s", nand, guest);
     return 0;
 }
@@ -228,6 +262,8 @@ void ios_init(const char* nand_dir, const char* id, int language) {
     lang = language;
     memset(bad_mem, 0, sizeof bad_mem); /* como tras apagar: solo queda lo que está en disco */
     mkdir(nand, 0755);
+    for (int i = 0; i < 32; i++)
+        if (fds[i].kind == D_FILE && fds[i].f) fclose(fds[i].f);
     memset(fds, 0, sizeof fds);
     ppcmsg = armmsg = ctrl = irq_flag = irq_mask = 0;
     q_head = q_count = 0;
@@ -244,14 +280,16 @@ void ios_init(const char* nand_dir, const char* id, int language) {
 #define FS_EUNKNOWN (-117)
 
 /* vuelca a la SD el directorio que contiene el archivo (la entrada nueva) */
-static void sync_parent(const char* file) {
-    char dir[1200];
+static int sync_parent(const char* file) {
+    char dir[1300];
     snprintf(dir, sizeof dir, "%s", file);
     char* slash = strrchr(dir, '/');
-    if (!slash) return;
+    if (!slash) return 0;
     *slash = 0;
     int d = open(dir[0] ? dir : "/", O_RDONLY);
-    if (d >= 0) { fsync(d); close(d); }
+    if (d < 0) return 0;
+    int ok = fsync(d) == 0;
+    return close(d) == 0 && ok;
 }
 /* Renombrado seguro para los guardados.
  * Nunca se borra el destino antes de tener el origen: rename() de POSIX
@@ -262,12 +300,18 @@ static void sync_parent(const char* file) {
 static int nand_rename(const char* from, const char* to) {
     struct stat st;
     if (stat(from, &st) != 0) return FS_ENOENT; /* el destino queda intacto */
-    if (poison_has(from)) {
+    if (other_writer(from, NULL) || other_writer(to, NULL) || poison_has(from)) {
         fprintf(stderr, "nand: no se publica %s: su escritura falló (se conserva el destino)\n", from);
         return FS_ENOSPC;
     }
     mkdirs_for(to);
-    if (rename(from, to) == 0) { bad_mark(to, 0, 0, 0); sync_parent(to); return 0; }
+    if (rename(from, to) == 0) {
+        retire_others(from, NULL);
+        retire_others(to, NULL);
+        bad_mark(to, 0, 0, 0);
+        sync_parent(to);
+        return 0;
+    }
     if (errno != EEXIST && errno != ENOTEMPTY && errno != EPERM && errno != EACCES) return FS_EUNKNOWN;
     char bak[1300];
     snprintf(bak, sizeof bak, "%s.pnbak", to);
@@ -278,6 +322,9 @@ static int nand_rename(const char* from, const char* to) {
         return FS_EUNKNOWN;
     }
     remove(bak);
+    retire_others(from, NULL);
+    retire_others(to, NULL);
+    bad_mark(to, 0, 0, 0);
     sync_parent(to);
     return 0;
 }
@@ -309,7 +356,9 @@ static int fs_ioctl(uint32_t cmd, uint32_t in, uint32_t out, uint32_t outlen) {
     case 7: /* Delete */
         guest_str(in, p, 64);
         if (nand_path(p, host, sizeof host)) return -101;
+        if (other_writer(host, NULL)) return FS_ENOSPC;
         if (remove(host) != 0) return FS_ENOENT;
+        retire_others(host, NULL);
         bad_mark(host, 0, 0, 0);
         return 0;
     case 8: { /* Rename */
@@ -434,7 +483,6 @@ static int open_device(const char* path, uint32_t mode) {
     snprintf(fds[fd].host, sizeof fds[fd].host, "%s", host);
     fseek(f, 0, SEEK_END);
     fds[fd].size = ftell(f);
-    if (bad_get(host, &fds[fd].bad_from, &fds[fd].bad_to)) { fds[fd].bad = 1; fds[fd].covered = fds[fd].bad_from; }
     fseek(f, 0, SEEK_SET);
     return fd;
 }
@@ -454,23 +502,21 @@ static int handle(uint32_t a) {
     case 2: /* close */
         if (fd && fd->kind == D_FILE && fd->f) {
             /* un guardado no está a salvo hasta llegar a la SD */
-            if (fd->written) {
-                if (fflush(fd->f) != 0 || fsync(fileno(fd->f)) != 0) fd->error = 1;
-            }
-            if (fclose(fd->f) != 0) fd->error = 1;
+            int failed = fd->written && (fflush(fd->f) || fsync(fileno(fd->f)));
+            if (fclose(fd->f)) failed = 1;
             fd->f = NULL;
-            if (fd->error) {
-                if (!fd->bad) { fd->bad = 1; fd->bad_from = 0; fd->bad_to = 0xFFFFFFFFu; }
-                bad_mark(fd->host, 1, fd->bad_from, fd->bad_to);
-                result = FS_ENOSPC;
+            if (fd->stale) {
+                if (fd->error || failed) result = FS_ENOSPC;
             } else if (fd->written) {
-                /* tramo desconocido (marca ilegible): vale haberlo rehecho todo */
-                if (fd->bad && fd->bad_to == 0xFFFFFFFFu) {
-                    struct stat st;
-                    if (stat(fd->host, &st) == 0 && fd->covered >= (uint64_t)st.st_size && fd->bad_from == 0) fd->bad = 0;
+                if (failed) {
+                    fd->error = fd->bad = 1;
+                    fd->bad_from = 0;
+                    fd->bad_to = UINT32_MAX;
                 }
-                bad_mark(fd->host, fd->bad, fd->bad_from, fd->bad_to); /* sigue marcado si no se cubrió */
-            }
+                if (fd->error) retire_others(fd->host, fd);
+                if (!bad_mark(fd->host, fd->bad, fd->bad_from, fd->bad_to) || fd->error)
+                    result = FS_ENOSPC;
+            } else if (failed) result = FS_ENOSPC;
         }
         if (fd) fd->kind = D_FREE;
         break;
@@ -479,16 +525,32 @@ static int handle(uint32_t a) {
             uint32_t buf = R32(a + 0x0C), len = R32(a + 0x10);
             if (cmd == 3) result = (int32_t)fread(pn_host(buf), 1, len, fd->f);
             else {
+                if (fd->stale || other_writer(fd->host, fd)) {
+                    fd->stale = fd->error = 1;
+                    result = FS_ENOSPC;
+                    break;
+                }
+                if (!len) { result = fd->error ? FS_ENOSPC : 0; break; }
+                int ready = !fd->error;
+                if (!fd->written) {
+                    /* Tomar el estado vigente al escribir y reservar la marca
+                     * ANTES de modificar el temporal, una vez por apertura. */
+                    fd->bad = bad_get(fd->host, &fd->bad_from, &fd->bad_to);
+                    fd->covered = fd->bad_from;
+                    fd->written = 1;
+                    ready = bad_store(fd->host, 1, 0, UINT32_MAX);
+                }
                 long at = ftell(fd->f);
                 uint32_t pos = at < 0 ? 0u : (uint32_t)at;
-                size_t w = fwrite(pn_host(buf), 1, len, fd->f);
-                fd->written = 1;
+                int invalid = at < 0 || (uint64_t)at + len >= UINT32_MAX;
+                size_t w = ready && !invalid ? fwrite(pn_host(buf), 1, len, fd->f) : 0;
                 if (w < len || fflush(fd->f) != 0 || ferror(fd->f)) {
                     /* SD llena o error de E/S: no fingir que se escribió. El error
                      * queda en el descriptor hasta cerrar, y el tramo queda marcado
                      * en disco ya (por si se corta la corriente). */
                     fd->error = 1;
-                    uint32_t end = pos + len;
+                    retire_others(fd->host, fd);
+                    uint32_t end = invalid ? UINT32_MAX : pos + len;
                     if (!fd->bad) { fd->bad = 1; fd->bad_from = pos; fd->bad_to = end; }
                     else { if (pos < fd->bad_from) fd->bad_from = pos; if (end > fd->bad_to) fd->bad_to = end; }
                     fd->covered = fd->bad_from;
@@ -497,7 +559,7 @@ static int handle(uint32_t a) {
                 } else {
                     result = fd->error ? FS_ENOSPC : (int32_t)w;
                     /* ¿esta escritura rehace el tramo pendiente, sin dejar huecos? */
-                    if (fd->bad && !fd->error && pos <= fd->covered && pos + (uint32_t)w > fd->covered) {
+                    if (fd->bad && fd->bad_to != UINT32_MAX && !fd->error && pos <= fd->covered && pos + (uint32_t)w > fd->covered) {
                         fd->covered = pos + (uint32_t)w;
                         if (fd->covered >= fd->bad_to) fd->bad = 0;
                     }

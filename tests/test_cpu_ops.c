@@ -32,6 +32,16 @@ static u32 run_at(CPUState* c, const PnGame* g, u32 pc) {
     return c->pc;
 }
 
+static u32 regs[1024];
+static u32 test_spr_read(CPUState* cpu, u16 spr, u32 pc) {
+    (void)cpu; (void)pc;
+    return spr == 287 ? 0xAABBCCDDu : regs[spr];
+}
+static void test_spr_write(CPUState* cpu, u16 spr, u32 v, u32 pc) {
+    (void)cpu; (void)pc;
+    regs[spr] = v;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) return 2;
     int wii = argv[2][0] == 'w';
@@ -77,6 +87,41 @@ int main(int argc, char** argv) {
     memcpy(pn_host(RAM), pn_host(A), 32); run_at(&c, &g, RAM); seq[2] = c.gpr[4];
     printf("código copiado: %u, %u, %u\n", seq[0], seq[1], seq[2]);
     CHECK(seq[0] == 1 && seq[1] == 2 && seq[2] == 1);
+
+    /* La novena palabra cambia incluso sin icbi. Probar en frío y en caliente. */
+    for (int flush = 0; flush <= 1; flush++) {
+        for (int i = 0; i < 3; i++) {
+            if (flush) pn_lookup_flush();
+            memcpy(pn_host(RAM), pn_host(0x80003240u + 64u * (i & 1)), 64);
+            CHECK(run_at(&c, &g, RAM) == SENTINEL);
+            CHECK(c.gpr[4] == 10u * (1u + (i & 1)));
+        }
+    }
+    /* Ninguna rutina coincide con la nueva instrucción. */
+    pn_host(RAM)[35] = 3;
+    CHECK(run_at(&c, &g, RAM) == RAM && !c.exception);
+
+    /* La versión sin hw.c de esta prueba usa registros de prueba. Los
+     * efectos de DEC y el valor por consola se comprueban en hw_wii. */
+    c.spr_write = test_spr_write;
+    c.spr_read = test_spr_read;
+    for (u32 i = 0; i < 9; i++) {
+        CHECK(run_at(&c, &g, 0x800032C0u + 32u * i) == SENTINEL);
+        CHECK(c.gpr[4] == 0x80100000u && !c.exception);
+    }
+    CHECK(run_at(&c, &g, 0x800033E0u) == SENTINEL && c.gpr[4] == 0xAABBCCDDu);
+    CHECK(run_at(&c, &g, 0x80003400u) == SENTINEL && (u32)c.timebase == 0x80100000u);
+    CHECK(run_at(&c, &g, 0x80003420u) == SENTINEL && (c.timebase >> 32) == 0x80100000u);
+
+    /* Un SPR desconocido conserva su excepción y la dirección de origen. */
+    CHECK(run_at(&c, &g, 0x80003440u) == 0x700u);
+    CHECK(c.exception == PPC_EXC_PROGRAM && c.srr0 == 0x80003440u && (c.srr1 & PPC_PROGRAM_ILLEGAL));
+    c.exception = 0;
+    c.msr = 0x6032u; /* MSR[PR]: usuario */
+    c.gpr[5] = 123;
+    ppc_fallback_instruction(&c, 0x7CB602A6u, 0x80003500u); /* mfdec r5 */
+    CHECK(c.pc == 0x700 && c.srr0 == 0x80003500u && (c.srr1 & PPC_PROGRAM_PRIV));
+    CHECK(c.gpr[5] == 123);
 
     pn_mem_shutdown();
     if (failures) return 1;

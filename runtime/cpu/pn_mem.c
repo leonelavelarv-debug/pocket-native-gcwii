@@ -230,15 +230,30 @@ static void ext_write(CPUState* cpu, u32 ea, u64 value, u8 size) {
  *   - dcbst/dcbf: barrera, porque el hilo de la GPU lee la RAM del juego;
  *   - dcbi: sin efecto en una memoria coherente;
  *   - icbi: el despachador olvida ese bloque de 32 bytes (código reescrito).
- * Cualquier otra instrucción sigue siendo ilegal, como antes. */
+ * El emisor C también delega mfspr/mtspr de registros que no trata
+ * en línea. Dejar a DolRecomp comprobar los privilegios y el número. */
 PnCacheOpStats pn_cacheop_stats;
 __attribute__((weak)) void pn_lookup_invalidate(uint32_t ea, uint32_t len) { (void)ea; (void)len; }
 
-static void cache_op_fallback(CPUState* c, u32 raw, u32 cia) {
+static void instruction_fallback(CPUState* c, u32 raw, u32 cia) {
     u32 op = raw >> 26, xo = (raw >> 1) & 0x3FFu, ra = (raw >> 16) & 31u, rb = (raw >> 11) & 31u;
     u32 ea = (ra ? c->gpr[ra] : 0u) + c->gpr[rb];
     if (op == 31) {
         switch (xo) {
+        case 339: /* mfspr */
+        case 467: { /* mtspr */
+            if (raw & 1u) break; /* Rc reservado */
+            u16 spr = (u16)(ra | (rb << 5));
+            u32 reg = (raw >> 21) & 31u;
+            if (xo == 339) {
+                u32 value = ppc_mfspr(c, spr, cia);
+                if (!c->exception) c->gpr[reg] = value;
+            } else {
+                ppc_mtspr(c, spr, c->gpr[reg], cia);
+            }
+            if (!c->exception) c->pc = cia + 4u;
+            return;
+        }
         case 54:  pn_cacheop_stats.dcbst++; __atomic_thread_fence(__ATOMIC_SEQ_CST); c->pc = cia + 4u; return;
         case 86:  pn_cacheop_stats.dcbf++;  __atomic_thread_fence(__ATOMIC_SEQ_CST); c->pc = cia + 4u; return;
         case 470: pn_cacheop_stats.dcbi++;  c->pc = cia + 4u; return;
@@ -265,5 +280,5 @@ void pn_cpu_attach(CPUState* cpu) {
     cpu->external_read = ext_read;
     cpu->external_write = ext_write;
     cpu->hid2 = PPC_HID2_PSE | PPC_HID2_LSQE; /* lo que deja el IPL/apploader */
-    cpu->instruction_fallback = cache_op_fallback;
+    cpu->instruction_fallback = instruction_fallback;
 }

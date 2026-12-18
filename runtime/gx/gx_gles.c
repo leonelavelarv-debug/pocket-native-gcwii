@@ -249,6 +249,7 @@ typedef struct TexEntry {
     size_t bytes;
     int from_efb;
     uint64_t ram_hash; /* copias del EFB: huella de la RAM de destino al copiar */
+    uint32_t tex_gen;
     uint32_t tlut_gen; /* con paleta: generación de TLUT con la que se comprobó */
     uint32_t ram_len;
 } TexEntry;
@@ -311,20 +312,11 @@ static void tex_evict_if_needed(void) {
 
 /* Huella de la RAM donde el juego pidió la copia. Si la CPU la reescribe
  * (otra textura cargada en el mismo sitio), la copia ya no es válida. */
-/* Huella de TODO el destino, sin leerlo entero cada cuadro: los primeros
- * 4 KiB completos y luego 32 bytes cada 512. Una escritura de la CPU en
- * cualquier tramo de 512 bytes la detecta (antes solo miraba 4 KiB). */
+/* El muestreo cada 512 bytes dejaba escrituras intermedias sin detectar.
+ * Una huella por copia y otra al primer uso tras cambiar cuadro o generación. */
 static uint64_t efb_dest_hash(uint32_t addr, uint32_t len) {
-    const uint8_t* p = gx_guest_ptr(addr);
-    if (!p || !len) return 0;
-    uint32_t head = len < 4096u ? len : 4096u;
-    uint64_t h = gx_hash64(p, head, 0xEFB);
-    for (uint32_t off = 4096u; off < len; off += 512u) {
-        const uint8_t* q = gx_guest_ptr(addr + off);
-        if (!q) break;
-        h = gx_hash64(q, len - off < 32u ? len - off : 32u, h);
-    }
-    return h;
+    const uint8_t* p = gx_guest_range(addr, len);
+    return p ? gx_hash64(p, len, 0xEFB) : 0;
 }
 
 /* bytes que ocupa en RAM una copia del EFB (formato de destino, en bloques
@@ -343,7 +335,8 @@ static uint32_t efb_copy_ram_size(uint32_t trig, unsigned w, unsigned h) {
     return ww * hh * bpp / 8;
 }
 static int efb_copy_still_valid(TexEntry* e) {
-    if (e->checked_frame == gx.frame) return 1; /* una comprobación por cuadro */
+    if (e->checked_frame == gx.frame && e->tex_gen == gx.tex_gen) return 1;
+    e->tex_gen = gx.tex_gen;
     e->checked_frame = gx.frame;
     if (efb_dest_hash(e->addr, e->ram_len) == e->ram_hash) return 1;
     pn_gpu_stats.efb_copies_overwritten++;
@@ -398,14 +391,13 @@ static GLuint bind_texture(unsigned map) {
         glBindTexture(GL_TEXTURE_2D, e->tex);
     } else {
         size_t gsize = gx_tex_guest_size(fmt, w, h);
-        const uint8_t* src = gx_guest_ptr(addr);
+        const uint8_t* src = gx_guest_range(addr, (uint32_t)gsize);
         if (!src) return 0;
         int same_shape = e->tex && e->addr == addr && e->fmt == fmt && e->w == w && e->h == h && e->tlut_key == tlut_key;
         uint64_t hash = e->hash;
-        /* se rehace el hash a lo más una vez por cuadro, o enseguida si se
-         * cargó otra paleta (antes un cambio de paleta esperaba al cuadro
-         * siguiente, y en C14X2 solo se miraban 256 de sus 16384 entradas) */
-        if (!same_shape || e->checked_frame != gx.frame || (paletted && e->tlut_gen != gx.tlut_gen)) {
+        /* La orden de invalidación fuerza una comprobación, no una subida. */
+        if (!same_shape || e->checked_frame != gx.frame || e->tex_gen != gx.tex_gen ||
+            (paletted && e->tlut_gen != gx.tlut_gen)) {
             hash = gx_hash64(src, gsize, fmt);
             if (paletted) {
                 uint32_t pal = fmt == GX_TF_C4 ? 32u : fmt == GX_TF_C8 ? 512u : 32768u;
@@ -442,6 +434,7 @@ static GLuint bind_texture(unsigned map) {
         }
         e->hash = hash;
         e->checked_frame = gx.frame;
+        e->tex_gen = gx.tex_gen;
         e->tlut_gen = gx.tlut_gen;
         e->used_frame = gx.frame;
     }
@@ -845,6 +838,7 @@ static void gles_efb_copy(void) {
         e->ram_len = efb_copy_ram_size(trig, (unsigned)tw, (unsigned)th);
         e->ram_hash = efb_dest_hash(dest, e->ram_len);
         e->checked_frame = gx.frame;
+        e->tex_gen = gx.tex_gen;
         if (fresh) tex_evict_if_needed(); /* la copia nueva está en uso: no se expulsa a sí misma */
         static GLuint copy_fbo;
         if (!copy_fbo) glGenFramebuffers(1, &copy_fbo);

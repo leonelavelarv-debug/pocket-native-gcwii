@@ -3,6 +3,7 @@
 #define DOLRECOMP_CPU_HEADER "pn_cpu.h"
 #include "fixture_generated.c" /* código de prueba de DolRecomp */
 #include "pn_run.h"
+#include "pn_run_ext.h"
 
 #include <stdio.h>
 
@@ -21,6 +22,9 @@ static void original_fn(CPUState* ctx) {
     calls_original++;
     CHECK(ctx->pc == 0x80300010u); /* entra con la dirección original */
     ctx->pc = 0x81234564u;          /* y "vuelve" a un sitio sin código */
+}
+static PnFunction duplicate(u32 a) {
+    return a == 0x80300000u || a == 0x80300020u ? original_fn : NULL;
 }
 static PnFunction alias_find_fn(u32 a) { return a == 0x80300010u ? original_fn : NULL; }
 
@@ -55,6 +59,25 @@ int main(void) {
     pn_run(&cpu, &g2, &quit);
     CHECK(calls_original == 2 && pn_run_stats.alias_hits == 1);
 
+    /* Dos candidatos idénticos hasta el retorno. No elegir el primero ni
+     * intentar distinguirlos leyendo fuera de la sección de código. */
+    memset(text, 0, sizeof text);
+    for (int k = 0; k < 64; k += 32) {
+        text[k] = 0x4E; text[k + 1] = 0x80; text[k + 3] = 0x20;
+    }
+    g2.find = duplicate;
+    pn_run_set_text_sections(NULL, 0);
+    cpu.pc = 0x80500000u;
+    memcpy(pn_host(cpu.pc), text, 32);
+    CHECK(pn_run(&cpu, &g2, &quit) == PN_RUN_MISS && calls_original == 2);
+
+    /* Una dirección baja sin función no implica una excepción. */
+    cpu.pc = 0;
+    CHECK(pn_run(&cpu, &g2, &quit) == PN_RUN_MISS && !cpu.exception);
+    ppc_program_exception(&cpu, PPC_PROGRAM_ILLEGAL, 0x80004020u);
+    CHECK(pn_run(&cpu, &g2, &quit) == PN_RUN_MISS && cpu.exception == PPC_EXC_PROGRAM);
+    CHECK(cpu.pc == 0x700u && cpu.srr0 == 0x80004020u);
+    pn_run_set_miss_log(NULL);
     pn_mem_shutdown();
     if (failures) return 1;
     printf("despacho: %llu despachos, %llu aciertos de caché, %llu alias, %llu sin código\n",

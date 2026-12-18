@@ -163,10 +163,7 @@ elif [ $wii = 1 ]; then
         rm -rf "$gen/hooks.new"
         exit 1
     fi
-    mv -f "$gen/hooks.new/hooks.conf" "$gen/hooks.conf"
-    mv -f "$gen/hooks.new/hooks.txt" "$gen/hooks.txt"
-    rmdir "$gen/hooks.new"
-    hooks_txt="$gen/hooks.txt"
+    hooks_txt="$gen/hooks.new/hooks.txt"
 fi
 # CPU explícita: si DolRecomp no tiene la base de títulos, cae a Gekko aunque sea Wii
 cpu=$([ $wii = 1 ] && echo broadway || echo gekko)
@@ -175,10 +172,18 @@ cpu=$([ $wii = 1 ] && echo broadway || echo gekko)
 [ $runtime_only = 1 ] || dolfp="$(fp "$disc/sys/main.dol" ${hooks_txt:+"$hooks_txt"} "cpu=$cpu" "kit=$kitfp" \
            "$here/titles/$id/patches.toml")"
 if [ $runtime_only = 1 ]; then
-    :
-elif [ "$(cat "$gen/dol.stamp" 2>/dev/null)" != "$dolfp" ] || [ ! -d "$gen/dol" ]; then
+    if [ $wii = 1 ]; then $py checkhooks "$gen" "$gen/dol"; fi
+elif [ "$(cat "$gen/dol.stamp" 2>/dev/null)" != "$dolfp" ] || [ ! -d "$gen/dol" ] ||
+     { [ $wii = 1 ] && ! $py checkhooks "$gen/hooks.new" "$gen/dol"; }; then
     rm -rf "$gen/dol.new"
-    args=(-j"$jobs" --cpu "$cpu")
+    doljobs="$jobs"
+    # Una instalación anterior puede tener todavía el emisor con la carrera.
+    # Solo el DOL lleva ganchos. RELs y compilación ARM64 siguen en paralelo.
+    if [ $wii = 1 ] && ! LC_ALL=C grep -aFq 'host hooks: %u (preloaded)' "$dolrecomp"; then
+        doljobs=1
+        echo ">> DolRecomp anterior: DOL en serie. Ejecuta kit/fetch-deps.sh para actualizarlo."
+    fi
+    args=(-j"$doljobs" --cpu "$cpu")
     [ $wii = 1 ] || args+=(--gamecube)
     [ -f "$here/titles/$id/patches.toml" ] && args+=(--config "$here/titles/$id/patches.toml")
     echo ">> DolRecomp: main.dol"
@@ -188,11 +193,17 @@ elif [ "$(cat "$gen/dol.stamp" 2>/dev/null)" != "$dolfp" ] || [ ! -d "$gen/dol" 
         DOLRECOMP_DISPATCH_LOOKUP=indexed "$dolrecomp" "${args[@]}" "$disc/sys/main.dol" "$gen/dol.new"
     fi
     check_cpu "$gen/dol.new" >/dev/null
+    if [ $wii = 1 ]; then $py checkhooks "$gen/hooks.new" "$gen/dol.new"; fi
     sync_tree "$gen/dol.new" "$gen/dol"
     sha256sum < "$disc/sys/main.dol" | cut -c1-64 > "$gen/source.dol.sha256"
     echo "$dolfp" > "$gen/dol.stamp"
 else
     echo ">> main.dol sin cambios (misma huella): no se recompila"
+fi
+if [ $wii = 1 ] && [ $runtime_only = 0 ]; then
+    mv -f "$gen/hooks.new/hooks.conf" "$gen/hooks.conf"
+    mv -f "$gen/hooks.new/hooks.txt" "$gen/hooks.txt"
+    rmdir "$gen/hooks.new"
 fi
 # la carpeta con chunks/ y el encabezado que incluyen
 dolgen="$(dirname "$(first "$gen/dol" -type d -name chunks)")"

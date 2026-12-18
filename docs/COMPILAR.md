@@ -50,6 +50,10 @@ Sale todo en `out/ports/`. Un perfil en `titles/<ID>/profile.conf` (copia
 
 ### Volver a compilar
 
+Para la [actualización de la cuarta auditoría](CORRECCIONES-AUDITORIA-4.md),
+ejecuta una vez `kit/fetch-deps.sh` y una compilación normal. El kit comprueba
+que el C contenga las llamadas de `hooks.txt` antes de reutilizar el DOL.
+
 El kit guarda una huella del contenido (disco, ganchos, DolRecomp, parches y
 kit). Si nada cambió, no regenera el C; si algo cambió, solo reemplaza los
 archivos distintos y ninja recompila únicamente esos.
@@ -74,7 +78,7 @@ cargan los módulos o no hay mando). `PN_ALLOW_MISSING_HOOKS=1` lo deja seguir.
 4. Si algo falla, el registro está en `ports/pocketnative-gcw/data/<ID>/log.txt`
    y las direcciones sin código en `misses.txt`. La cabecera del registro dice
    la escala efectiva, la energía, la afinidad de núcleos y las variables `PN_*`;
-   al final aparece el código de salida: 3 = código sin recompilar,
+   al final aparece el código de salida: 3 = dirección sin código o retorno inválido,
    5 = `rels.bin` inservible, 6 = excepción del procesador (con SRR0 y la instrucción).
 
 ## 5. Subirlo a GitHub desde Termux

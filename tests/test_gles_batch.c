@@ -171,13 +171,19 @@ int main(void) {
         bp(0x52000060u);                              /* formato RGBA8, a textura */
         unsigned ow = pn_gpu_stats.efb_copies_overwritten;
         gx.frame++;
-        memset(pn_host(D + 8192u), 0x33, 64);         /* fuera de los primeros 4 KiB */
+        memset(pn_host(D + 8256u), 0x33, 32);         /* fuera de los primeros 4 KiB */
         bp(0x88000000u | (6u << 20) | (127u << 10) | 127u);
         bp(0x94000000u | (D >> 5));
         gx.dirty |= GX_DIRTY_TEXTURES;
         be->draw(&d);
         be->sync_point();
-        CHECK(pn_gpu_stats.efb_copies_overwritten == ow + 1); /* antes: 0, seguía la copia vieja */
+        CHECK(pn_gpu_stats.efb_copies_overwritten == ow + 1); /* escritura entre dos muestras */
+        bp(0x52000060u);                              /* crear otra copia para probar +8192 */
+        memset(pn_host(D + 8192u), 0x55, 32);
+        bp(0x66001000u);
+        be->draw(&d);
+        be->sync_point();
+        CHECK(pn_gpu_stats.efb_copies_overwritten == ow + 2);
     }
 
     /* ---- 5) cuatro texturas de 4 MiB en un cuadro con presupuesto de 8 MiB ---- */
@@ -240,6 +246,29 @@ int main(void) {
         CHECK(px[1] > 200 && px[0] < 50);                          /* verde, en el mismo cuadro (antes: rojo) */
         glDeleteFramebuffers(1, &rd);
         CHECK(glGetError() == GL_NO_ERROR);
+    }
+
+    /* RGB565 sin paleta, misma dirección y cuadro. Solo cambia la RAM.
+     * Debe bastar BP 0x66, incluso si vuelve a escribir el mismo valor. */
+    {
+        const uint32_t addr = 0x00620000u;
+        uint8_t* tex = pn_host(addr);
+        bp(0x88000000u | (4u << 20) | (3u << 10) | 3u);
+        bp(0x94000000u | (addr >> 5));
+        unsigned uploads = pn_gpu_stats.texture_uploads;
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 32; j += 2) {
+                tex[j] = i ? 0x07 : 0xF8;
+                tex[j + 1] = i ? 0xE0 : 0;
+            }
+            bp(0x66001000u);
+            be->draw(&d);
+            be->sync_point();
+            CHECK(pn_gpu_stats.texture_uploads == uploads + (i ? 2u : 1u));
+        }
+        CHECK(glGetError() == GL_NO_ERROR);
+        CHECK(gx_guest_range(PN_MEM1_SIZE - 32, 32) != NULL);
+        CHECK(gx_guest_range(PN_MEM1_SIZE - 32, 33) == NULL);
     }
 
     /* ---- 7) tabla de programas llena (PN_PROG_CAP=16 en la prueba): se vacía y sigue ---- */

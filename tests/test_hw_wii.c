@@ -63,11 +63,44 @@ static const char* make_gc_disc(int with_dol) {
     return r;
 }
 
+static void test_decrementer(const PnHwConfig* config) {
+    for (u32 d = 0; d <= 2; d++) {
+        pn_cpu_attach(&cpu);
+        hw_init(config, &cpu);
+        cpu.pc = 0x80004000u;
+        cpu.msr = 0xA032u;
+        CHECK(ppc_mfspr(&cpu, 287, cpu.pc) == (config->wii ? 0x00087102u : PPC_GEKKO_PVR));
+        ppc_mtspr(&cpu, 22, d, cpu.pc);
+        s64 deadline = (s64)(d + 1) * 12;
+        CHECK(pn_events_slice() == deadline);
+        cpu.downcount = 1;
+        pn_events_advance(&cpu);
+        CHECK(!cpu.exception && ppc_mfspr(&cpu, 22, cpu.pc) == 0);
+        CHECK(pn_events_slice() == 1);
+        cpu.downcount = 0;
+        pn_events_advance(&cpu);
+        CHECK(cpu.pc == 0x900 && cpu.srr0 == 0x80004000 && cpu.exception);
+        cpu.exception = 0;
+        cpu.msr |= 0x8000;
+        step(1);
+        CHECK(!cpu.exception);
+        /* DEC se rearma dentro de una rebanada de 4000 ciclos. */
+        cpu.downcount = pn_events_slice() - 50;
+        ppc_mtspr(&cpu, 22, 1, cpu.pc);
+        CHECK(cpu.downcount == 24 && ppc_mfspr(&cpu, 22, cpu.pc) == 1);
+        cpu.downcount = 0;
+        pn_events_advance(&cpu);
+        CHECK(cpu.pc == 0x900 && cpu.exception && ppc_mfspr(&cpu, 22, cpu.pc) == UINT32_MAX);
+    }
+    pn_cpu_attach(&cpu);
+}
+
 int main(void) {
     /* ---------------- Wii ---------------- */
     if (pn_mem_init(PN_CONSOLE_WII)) return 2;
     pn_cpu_attach(&cpu);
     PnHwConfig cfg = {.wii = 1};
+    test_decrementer(&cfg);
     hw_init(&cfg, &cpu);
     if (system("rm -rf /tmp/pn_hw_nand && mkdir -p /tmp/pn_hw_nand") != 0) return 2;
     ios_init("/tmp/pn_hw_nand", "PNTW01", 4);
@@ -99,6 +132,7 @@ int main(void) {
     memset(&cpu, 0, sizeof cpu);
     pn_cpu_attach(&cpu);
     PnHwConfig gc = {0};
+    test_decrementer(&gc);
     hw_init(&gc, &cpu);
 
     /* VI: solo DI1 en la línea 263 (segundo campo). Antes no saltaba nunca. */

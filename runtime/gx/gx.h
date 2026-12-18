@@ -68,6 +68,7 @@ typedef struct GxState {
     uint8_t tmem[0x80000];
     /* EFB */
     uint32_t pe_token;
+    uint32_t tex_gen;  /* invalidación explícita de texturas (BP 0x66) */
     uint32_t tlut_gen; /* sube con cada carga de paleta (BP 0x65) */
     int draw_done, token_hit, token_irq; /* token_irq: BP 0x48 (0x47 solo actualiza el valor) */
     uint64_t frame;
@@ -121,6 +122,7 @@ size_t gx_decode_vertices(unsigned vat, const uint8_t* src, unsigned count, uint
 
 /* Memoria del invitado para arrays indexados y listas (la da runtime/cpu). */
 const uint8_t* gx_guest_ptr(uint32_t address);
+const uint8_t* gx_guest_range(uint32_t address, uint32_t len);
 
 #ifdef __cplusplus
 }

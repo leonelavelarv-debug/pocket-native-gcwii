@@ -27,6 +27,7 @@ Ver [docs/ROADMAP.md](docs/ROADMAP.md).
 | Correcciones de la auditoría del 18-12-2026 (guardados, gather pipe, RELs, lotes, EFB) | ✅ 0.2.4 ([detalle](docs/AUDITORIA-0.2.4.md)) |
 | Segunda auditoría (guardados truncados, kit con 636 RELs, AI/IPC, VI, borrado EFB, texturas) | ✅ 0.2.5 ([detalle](docs/AUDITORIA-0.2.5.md)) |
 | Tercera auditoría (instrucciones de caché, integridad del kit, RELs, NAND, paletas, concurrencia) | ✅ 0.2.6 ([detalle](docs/AUDITORIA-0.2.6.md)) |
+| Cuarta auditoría (registros, temporizador, guardados, despacho, ganchos y texturas) | [Correcciones y actualización](docs/CORRECCIONES-AUDITORIA-4.md) |
 | Zelda Skyward Sword (SOUP01): perfil, controles, búsqueda de funciones | ✅ listo para la primera prueba |
 | Audio (AX) | ⏳ fase 3 |
 
