@@ -114,7 +114,7 @@ si el runtime hace la función, pone `pc = lr` y vuelve.
 **RELs en dirección fija** (`hle.c`, `kit/pnwii.py`):
 
 ```
- rels.arc ─u8─► *.rel ─DolRecomp --rel-base 0x84000000─► C compilado en 0x84xxxxxx
+ rels.arc ─u8─► *.rel ─relbase─► DolRecomp --rel-base B ─► C compilado en B..B+tamaño
      │                                   │ (bases en el registro)
      └───────── pnwii.py relpack ◄───────┘ imágenes reubicadas -> rels.bin
  juego: carga el REL en su montón y llama a OSLink(info, bss)
@@ -122,8 +122,13 @@ si el runtime hace la función, pone `pc = lr` y vuelve.
         juego con direcciones fijas y lo encadena a la lista de módulos
 ```
 
-La zona 0x84000000+ (física 0x04000000) no existe en la Wii: se mapea sin
-reservar memoria y solo ocupa RAM lo que el juego tiene cargado.
+B se elige para que todo REL quede a menos de 32 MiB del código del DOL,
+que es lo que alcanza un `bl` (REL24): justo encima de MEM1 (0x81800000) o,
+si no caben (Skyward Sword tiene 636), justo debajo de 0x80000000, con 256
+bytes entre RELs en vez de 64 KiB (parche 0003). Esa zona no existe en la
+Wii: se mapea sin reservar memoria y solo ocupa RAM lo que está cargado.
+Riesgo conocido: un juego que compruebe "puntero >= 0x80000000" vería mal
+los datos de un REL colocado debajo de 0x80000000.
 
 **Mando**: `KPADReadEx`/`KPADRead`/`WPADProbe`/`KPADGetMplsStatus` devuelven
 un Wiimote + MotionPlus + Nunchuk hechos con el mando: la pose del Wiimote

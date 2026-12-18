@@ -8,7 +8,7 @@ extern const PnRelFind pn_rel_table[] __attribute__((weak));
 extern const unsigned pn_rel_count __attribute__((weak));
 
 PnFunction pn_rel_lookup(u32 a) {
-    if (!&pn_rel_count || !pn_rel_count || a < 0x84000000u) return 0;
+    if (!&pn_rel_count || !pn_rel_count || a < pn_rel_table[0].start) return 0;
     unsigned lo = 0, hi = pn_rel_count;
     while (lo < hi) { unsigned mid = (lo + hi) / 2; if (pn_rel_table[mid].start <= a) lo = mid + 1; else hi = mid; }
     return lo ? pn_rel_table[lo - 1].find(a) : 0;

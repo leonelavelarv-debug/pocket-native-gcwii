@@ -24,7 +24,8 @@ static uint32_t load_into_heap(const char* path, uint32_t at) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 4) return 2;
+    if (argc < 5) return 2;
+    const uint32_t B = (uint32_t)strtoul(argv[4], NULL, 0); /* base del primer REL */
     if (pn_mem_init(PN_CONSOLE_WII)) return 2;
     CHECK(hle_load_rels(argv[1]) == 2);
     FILE* hk = fopen("/tmp/pn_hooks.conf", "w");
@@ -37,17 +38,19 @@ int main(int argc, char** argv) {
     uint32_t m1 = 0x90100000u, m2 = 0x90120000u;
     CHECK(load_into_heap(argv[2], m1) > 0x80);
     CHECK(load_into_heap(argv[3], m2) > 0x40);
-    memset(pn_host(0x84000000u), 0xAB, 0x100); /* basura donde irá el bss */
+    memset(pn_host(B), 0xAB, 0x100); /* basura donde irá el bss */
     c.gpr[3] = m1; c.gpr[4] = 0x90130000u; c.lr = 0x80002000u;
     CHECK(dolrecomp_host_hook(&c, 0x80001000u) == 1);
     CHECK(c.gpr[3] == 1 && c.pc == 0x80002000u);
     c.gpr[3] = m2; c.lr = 0x80002000u;
     CHECK(dolrecomp_host_hook(&c, 0x80001000u) == 1);
     /* encabezado como lo deja OSLink: prólogo absoluto, lista de módulos */
-    CHECK(R(m1 + 0x34) == 0x8400006Cu);
+    CHECK(R(m1 + 0x34) == B + 0x6Cu);
     CHECK(R(0x800030C8u) == m1 && R(0x800030CCu) == m2 && R(m1 + 4) == m2 && R(m2 + 8) == m1);
-    CHECK(R(0x8400008Cu) == 0x8400006Cu && R(0x84000090u) == 0x80003100u); /* datos reubicados */
-    CHECK(R(0x84000098u) == 0); /* bss borrado (alineado a 8 tras fixSize 0x94) */
+    CHECK(R(B + 0x90u) == B + 0x6Cu && R(B + 0x94u) == 0x80003100u); /* datos reubicados */
+    CHECK(R(B + 0x98u) == 0); /* bss borrado (alineado a 8 tras fixSize 0x98) */
+    /* el b al DOL (REL24) quedó bien codificado en la imagen */
+    CHECK((R(B + 0x8Cu) & 0x03FFFFFCu) == ((0x80003100u - (B + 0x8Cu)) & 0x03FFFFFCu));
     /* el prólogo corre recompilado: deja la dirección de datos y llama al módulo 2 (li r3,7) */
     PnGame g = {.find = find};
     volatile int quit = 0;

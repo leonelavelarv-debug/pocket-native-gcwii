@@ -2,6 +2,7 @@
 """pnwii.py — herramientas del kit para juegos de Wii (Pocket Native GC/Wii).
 
   u8        extrae un archivo U8 (.arc), comprimido o no con Yaz0
+  relbase   elige dónde van los RELs (a menos de 32 MiB del DOL)
   relpack   reubica cada REL a su dirección fija (la que le dio DolRecomp)
             y los junta en rels.bin para el runtime
   relglue   escribe el C que une los RELs recompilados con el runtime
@@ -187,6 +188,34 @@ def relpack(log, out):
     print(f"relpack: {len(modules)} RELs, {lo:08X}-{hi:08X} ({(hi - lo) >> 20} MiB de direcciones), {out}")
 
 
+def relbase(dol, rel_dir, align_to):
+    """Dirección para el primer REL: todos deben quedar a menos de 32 MiB del
+    código del DOL (alcance de un bl, REL24) y fuera de la RAM del juego.
+    Preferimos justo encima de MEM1 (0x81800000); si no caben, justo debajo
+    de 0x80000000. Mismo orden y espaciado que DolRecomp."""
+    secs, _ = dol_text(dol)
+    d0 = min(a for a, _ in secs)
+    d1 = max(a + len(b) for a, b in secs)
+    paths = sorted(str(p) for p in Path(rel_dir).rglob("*.rel"))
+    total = 0
+    for p in paths:
+        data = yaz0(Path(p).read_bytes())
+        bss = struct.unpack(">I", data[0x20:0x24])[0]
+        total = align(total + len(data) + bss, align_to)
+    reach = 0x02000000 - 0x100
+    hi_end = d0 + reach
+    if 0x81800000 + total <= hi_end:
+        base = 0x81800000
+    else:
+        base = (0x80000000 - total - 0x10000) & ~(align_to - 1)
+        if base < d1 - reach:
+            sys.exit(f"relbase: {len(paths)} RELs ocupan {total / 1048576:.1f} MiB y no caben a 32 MiB del DOL "
+                     f"({d0:08X}-{d1:08X})")
+    print(f"relbase: {len(paths)} RELs, {total / 1048576:.1f} MiB, DOL {d0:08X}-{d1:08X} -> base {base:08X}",
+          file=sys.stderr)
+    print(f"0x{base:08X}")
+
+
 def relglue(generated_rels, out_dir):
     """Un .c por REL (cada generated.h define su propia búsqueda) y una tabla."""
     root = Path(generated_rels)
@@ -368,6 +397,7 @@ def main():
     a = sub.add_parser("u8"); a.add_argument("arc"); a.add_argument("out")
     a = sub.add_parser("relpack"); a.add_argument("dolrecomp_log"); a.add_argument("out")
     a = sub.add_parser("relglue"); a.add_argument("generated_rels"); a.add_argument("out_dir")
+    a = sub.add_parser("relbase"); a.add_argument("dol"); a.add_argument("rel_dir"); a.add_argument("--align", default="0x100")
     a = sub.add_parser("sigscan")
     a.add_argument("dol"); a.add_argument("db"); a.add_argument("--us-symbols"); a.add_argument("--dolphin-map")
     a.add_argument("--conf", required=True); a.add_argument("--hooks", required=True)
@@ -379,6 +409,8 @@ def main():
         relpack(args.dolrecomp_log, args.out)
     elif args.cmd == "relglue":
         relglue(args.generated_rels, args.out_dir)
+    elif args.cmd == "relbase":
+        relbase(args.dol, args.rel_dir, int(args.align, 0))
     else:
         sys.exit(sigscan(args.dol, args.db, args.us_symbols, args.want.split(","), args.conf, args.hooks, args.dolphin_map))
 

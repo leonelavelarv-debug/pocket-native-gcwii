@@ -12,7 +12,8 @@
 #   - busca en tu DOL las funciones del SDK que el runtime hace él mismo
 #     (OSLink, KPADReadEx...) con las firmas de Dolphin; para Skyward
 #     Sword también con los símbolos de la versión de EE. UU. (zeldaret/ss)
-#   - extrae los RELs (rels.arc), los recompila en dirección fija y guarda
+#   - extrae los RELs (rels.arc), los recompila en una dirección fija a
+#     menos de 32 MiB del DOL (alcance de un bl) y guarda
 #     sus imágenes reubicadas en rels.bin
 # Ningún archivo del juego entra al repositorio ni al port: el binario, rels.bin
 # y hooks.conf salen de TU disco y se quedan en tu PC y tu consola.
@@ -104,9 +105,11 @@ if [ -n "$rels_src" ] || [ -d "$disc/files/rels" ]; then
             cp -r "$disc/files/rels" "$gen/rels_raw"
         fi
         reldir="$(dirname "$(find "$gen/rels_raw" -name '*.rel' | head -1)")"
-        echo ">> DolRecomp: $(find "$reldir" -name '*.rel' | wc -l) RELs en dirección fija desde 0x84000000"
-        DOLRECOMP_DISPATCH_LOOKUP=indexed "$dolrecomp" -j"$jobs" --rel-base 0x84000000 $([ $wii = 1 ] || echo --gamecube) \
-            "$reldir" $([ $wii = 1 ] && echo "$id") "$gen/rels_out" | tee "$gen/rels.log"
+        # todos los RELs a menos de 32 MiB del código del DOL (alcance de un bl)
+        relbase="$($py relbase "$disc/sys/main.dol" "$reldir" --align 0x100)"
+        echo ">> DolRecomp: $(find "$reldir" -name '*.rel' | wc -l) RELs en dirección fija desde $relbase"
+        DOLRECOMP_REL_ALIGN=0x100 DOLRECOMP_DISPATCH_LOOKUP=indexed "$dolrecomp" -j"$jobs" --rel-base "$relbase" \
+            $([ $wii = 1 ] || echo --gamecube) "$reldir" $([ $wii = 1 ] && echo "$id") "$gen/rels_out" | tee "$gen/rels.log"
         $py relpack "$gen/rels.log" "$gen/rels.bin"
         $py relglue "$(dirname "$(find "$gen/rels_out" -type d -name chunks | head -1)")/.." "$gen/relglue"
         touch "$gen/rels.stamp"

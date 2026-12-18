@@ -8,7 +8,9 @@
  * Un REL es código que el juego carga en su montón cuando lo necesita y
  * enlaza con OSLink. La dirección real depende del montón, así que ningún
  * recompilador puede saberla. Solución: el kit le da a cada REL una dirección
- * fija fuera de la RAM del juego (desde 0x84000000), DolRecomp lo compila
+ * fija fuera de la RAM del juego, pero a menos de 32 MiB del código del DOL
+ * (alcance de un bl): justo encima de MEM1 (0x81800000) o, si no caben,
+ * justo debajo de 0x80000000. DolRecomp lo compila
  * ahí, y el kit guarda su imagen ya reubicada en rels.bin. Cuando el juego
  * llama a OSLink, aquí se copia esa imagen a su dirección fija, se borra su
  * BSS y se deja el encabezado del juego como OSLink lo dejaría, pero con

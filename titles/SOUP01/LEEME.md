@@ -10,8 +10,9 @@
    tamaño. Si alguna no aparece, Dolphin la encuentra:
    *Símbolos → Generar símbolos desde → Base de datos de firmas*, luego
    *Guardar mapa de símbolos*, y `--dolphin-map ese.map`.
-2. **636 RELs** (`files/rels.arc`): se extraen, DolRecomp los compila desde
-   0x84000000 y `rels.bin` guarda sus imágenes ya reubicadas. El juego los
+2. **636 RELs** (`files/rels.arc`): se extraen, `pnwii.py relbase` elige
+   una base a menos de 32 MiB del código del DOL (lo que alcanza un `bl`),
+   DolRecomp los compila ahí y `rels.bin` guarda sus imágenes ya reubicadas. El juego los
    sigue cargando con `OSLink`, que el runtime hace él mismo.
 3. **IOS**: el disco se lee de la carpeta extraída; las partidas van a
    `data/SOUP01/nand/title/00010000/534f5550/data/`.

@@ -1,0 +1,49 @@
+diff --git a/src/app/pipeline.c b/src/app/pipeline.c
+index d5cb313..81bfa15 100644
+--- a/src/app/pipeline.c
++++ b/src/app/pipeline.c
+@@ -2934,6 +2934,20 @@ u32 align_up_cli(u32 value, u32 alignment, int* ok) {
+     return (u32)result;
+ }
+ 
++/* Pocket Native: DOLRECOMP_REL_ALIGN overrides the 64 KiB spacing between
++   auto-placed RELs. With hundreds of RELs (Skyward Sword has 636) the default
++   spacing pushes them past the +-32 MiB reach of a REL24 branch to the DOL. */
++static u32 rel_auto_align(void) {
++    const char* v = getenv("DOLRECOMP_REL_ALIGN");
++    if (v && v[0]) {
++        unsigned long a = strtoul(v, NULL, 0);
++        if (a >= 4 && (a & (a - 1)) == 0)
++            return (u32)a;
++        fprintf(stderr, "warning: DOLRECOMP_REL_ALIGN must be a power of two >= 4\n");
++    }
++    return REL_AUTO_ALIGN;
++}
++
+ int next_rel_base(const RELFile* rel, u32* cursor) {
+     u32 end;
+     int ok = 1;
+@@ -2944,7 +2958,7 @@ int next_rel_base(const RELFile* rel, u32* cursor) {
+     }
+ 
+     end = rel->base_address + rel->file_size + rel->bss_size;
+-    *cursor = align_up_cli(end, REL_AUTO_ALIGN, &ok);
++    *cursor = align_up_cli(end, rel_auto_align(), &ok);
+     if (!ok) {
+         fprintf(stderr, "error: REL auto address range overflow\n");
+         return 0;
+diff --git a/src/frontend/container/rel.c b/src/frontend/container/rel.c
+index 1df039a..7d8abdd 100644
+--- a/src/frontend/container/rel.c
++++ b/src/frontend/container/rel.c
+@@ -195,7 +195,9 @@ static int require_patch_range(const RELSection* section, u32 offset,
+ 
+ static int check_rel_delta(s64 delta, s64 min, s64 max, const char* type) {
+     if ((delta & 3) != 0 || delta < min || delta > max) {
+-        fprintf(stderr, "error: REL %s relocation target is out of range\n", type);
++        fprintf(stderr, "error: REL %s relocation target is out of range "
++                        "(distance %lld bytes; place RELs closer to their targets with --rel-base "
++                        "and DOLRECOMP_REL_ALIGN)\n", type, (long long)delta);
+         return 0;
+     }
+     return 1;
