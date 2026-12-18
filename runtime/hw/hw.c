@@ -14,6 +14,7 @@
  */
 #include "hw.h"
 #include "../cpu/pn_mem.h"
+#include "../cpu/pn_gp.h"
 #include "../cpu/pn_run.h"
 #include "../wii/ios.h"
 
@@ -88,10 +89,24 @@ static void ai_dma_done(void);
 #define EXC_EXTERNAL 0x40000000u
 #define EXC_DECREMENTER 0x20000000u
 
+/* Latencia máxima de un comando GX en el gather pipe: ~100 µs de CPU
+ * emulada. Agrupa ráfagas sin dejar colgado un flujo corto. */
+#define GP_MAX_LATENCY_CYCLES 65536u
+static uint64_t gp_pending_since;
+
 void pn_events_advance(CPUState* ctx) {
     s64 used = last_slice - ctx->downcount;
     cycles += (uint64_t)(used > 0 ? used : 0);
     ctx->timebase = cycles / TB_DIV;
+
+    if (pn_gp_pending()) {
+        if (!gp_pending_since) gp_pending_since = cycles ? cycles : 1;
+        else if (cycles - gp_pending_since >= GP_MAX_LATENCY_CYCLES) {
+            pn_gp_stats.latency++;
+            pn_gp_flush();
+            gp_pending_since = 0;
+        }
+    } else gp_pending_since = 0;
 
     if (cycles >= next_vi) {
         next_vi += vi_period;
@@ -201,9 +216,15 @@ static void dsp_send(uint32_t m) {
 static void (*audio_sink)(const int16_t* be_stereo, unsigned frames, unsigned rate);
 void hw_set_audio_sink(void (*sink)(const int16_t*, unsigned, unsigned)) { audio_sink = sink; }
 
+/* AI_CR: bit 6 (AIDFR/DMAFR) = tasa del DMA de audio: 1 = 32 kHz, 0 = 48 kHz;
+ * bit 1 (AISFR) = tasa del streaming del disco: 1 = 48 kHz, 0 = 32 kHz
+ * (como Dolphin y libogc; en 0.2.3 estaban al revés). */
+static unsigned ai_dma_rate(void) { return (rd32(B_AI, 0x00) & 0x40) ? 32000 : 48000; }
+static unsigned ai_stream_rate(void) { return (rd32(B_AI, 0x00) & 0x02) ? 48000 : 32000; }
+
 static void ai_dma_start(void) {
     uint32_t blocks = rd16(B_DSP, 0x36) & 0x7FFFu;
-    unsigned rate = (rd32(B_AI, 0x00) & 0x40) ? 48000 : 32000;
+    unsigned rate = ai_dma_rate();
     uint64_t frames = (uint64_t)blocks * 32 / 4;
     ai_period = frames * (uint64_t)cfg.cpu_hz / rate;
     next_ai = cycles + (ai_period ? ai_period : 1000);
@@ -211,7 +232,7 @@ static void ai_dma_start(void) {
 static void ai_dma_done(void) {
     uint32_t addr = ((uint32_t)(rd16(B_DSP, 0x30) & 0x3FF) << 16) | (rd16(B_DSP, 0x32) & 0xFFE0u);
     uint32_t blocks = rd16(B_DSP, 0x36) & 0x7FFFu;
-    if (audio_sink && blocks) audio_sink((const int16_t*)pn_host(addr), blocks * 8, (rd32(B_AI, 0x00) & 0x40) ? 48000 : 32000);
+    if (audio_sink && blocks) audio_sink((const int16_t*)pn_host(addr), blocks * 8, ai_dma_rate());
     uint16_t cr = rd16(B_DSP, 0x0A);
     wr16(B_DSP, 0x0A, cr | 0x08); /* AIDINT */
     if (cr & 0x10) hw_raise(PI_INT_DSP);
@@ -240,10 +261,18 @@ static int block_of(uint32_t ea, unsigned* off) {
     }
 }
 
+/* el frontend sabe si el hilo GPU tiene bytes sin procesar */
+__attribute__((weak)) int pn_gpu_busy(void) { return 0; }
+
 uint32_t pn_mmio_read(uint32_t ea, unsigned size) {
     unsigned off;
     int b = block_of(ea, &off);
     if (b < 0) return 0;
+    /* quien lee CP/PE/PI/VI suele estar esperando a la GPU: que le llegue todo */
+    if (pn_gp_pending() && (b == B_CP || b == B_PE || b == B_PI || b == B_VI)) {
+        pn_gp_stats.mmio++;
+        pn_gp_flush();
+    }
     if (b == B_HW) return cfg.wii ? ios_hw_read(off, size) : 0;
     /* registros que se calculan al leer */
     switch (b) {
@@ -258,7 +287,8 @@ uint32_t pn_mmio_read(uint32_t ea, unsigned size) {
         }
         break;
     case B_CP:
-        if (off == 0x00) wr16(B_CP, 0x00, 0x000C); /* FIFO vacío, GPU ociosa */
+        if (off == 0x00) /* bits 2-3: GPU ociosa solo si de verdad no tiene trabajo */
+            wr16(B_CP, 0x00, pn_gpu_busy() ? 0x0000 : 0x000C);
         break;
     case B_SI:
         if (off >= 0x04 && off < 0x30 && ((off - 4) % 12) < 8) {
@@ -285,7 +315,7 @@ uint32_t pn_mmio_read(uint32_t ea, unsigned size) {
         break;
     case B_AI:
         if (off == 0x08) { /* contador de muestras */
-            unsigned rate = (rd32(B_AI, 0x00) & 0x02) ? 32000 : 48000;
+            unsigned rate = ai_stream_rate();
             wr32(B_AI, 0x08, (rd32(B_AI, 0x00) & 1) ? (uint32_t)(cycles * rate / (uint64_t)cfg.cpu_hz) : 0);
         }
         break;

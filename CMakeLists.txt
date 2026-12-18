@@ -40,6 +40,7 @@ add_compile_options(-Wall ${PN_FLAGS})
 # ---- núcleo (sin SDL ni GL) --------------------------------------------------
 add_library(pn_core STATIC
   runtime/cpu/pn_mem.c
+  runtime/cpu/pn_sync.c
   runtime/cpu/pn_run.c
   runtime/gx/gx_fifo.c
   runtime/gx/gx_vtx.c
@@ -52,6 +53,9 @@ add_library(pn_core STATIC
   ${PN_DOLRECOMP_DIR}/src/cpu/cpu.c)
 target_include_directories(pn_core PUBLIC runtime runtime/cpu runtime/gx runtime/hw runtime/hle runtime/wii ${PN_DOLRECOMP_DIR}/src)
 target_link_libraries(pn_core PUBLIC m)
+# sync del código generado -> publica el gather pipe (runtime/cpu/pn_sync.c).
+# Es una opción de ENLACE: no cambia cómo se compila el C generado.
+target_link_options(pn_core INTERFACE "-Wl,--wrap=ppc_memory_fence")
 if(PN_FAST_FLOAT)
   target_compile_definitions(pn_core PUBLIC PN_FAST_FLOAT=1)
 endif()
@@ -138,6 +142,11 @@ if(PN_BUILD_TESTS)
   target_link_libraries(test_ios PRIVATE pn_core)
   add_test(NAME ios COMMAND test_ios)
 
+  add_executable(test_gp_flush tests/test_gp_flush.c)
+  target_include_directories(test_gp_flush PRIVATE runtime)
+  target_link_libraries(test_gp_flush PRIVATE pn_hw pn_core)
+  add_test(NAME gp_flush COMMAND test_gp_flush)
+
   add_executable(test_wiimote tests/test_wiimote.c)
   target_link_libraries(test_wiimote PRIVATE pn_core)
   add_test(NAME wiimote COMMAND test_wiimote)
@@ -169,5 +178,21 @@ if(PN_BUILD_TESTS)
   find_program(GLSLANG NAMES glslangValidator glslang)
   if(GLSLANG)
     add_test(NAME shaders_glsl_es COMMAND sh ${T}/validate_shaders.sh $<TARGET_FILE:test_gx> ${GLSLANG})
+  endif()
+
+  # backend GLES de verdad (Mesa llvmpipe, sin pantalla), solo si el anfitrión
+  # tiene EGL + GLES 3 y no es una compilación cruzada
+  if(NOT CMAKE_CROSSCOMPILING)
+    find_path(PN_TEST_GLES_INC GLES3/gl3.h)
+    find_path(PN_TEST_EGL_INC EGL/egl.h)
+    find_library(PN_TEST_EGL NAMES EGL libEGL.so.1)
+    find_library(PN_TEST_GLES NAMES GLESv2 libGLESv2.so.2)
+    if(PN_TEST_GLES_INC AND PN_TEST_EGL_INC AND PN_TEST_EGL AND PN_TEST_GLES)
+      add_executable(test_gles_batch tests/test_gles_batch.c runtime/gx/gx_gles.c)
+      target_include_directories(test_gles_batch PRIVATE runtime ${PN_TEST_GLES_INC} ${PN_TEST_EGL_INC})
+      target_link_libraries(test_gles_batch PRIVATE pn_core ${PN_TEST_EGL} ${PN_TEST_GLES} m)
+      add_test(NAME gles_batch COMMAND test_gles_batch)
+      set_tests_properties(gles_batch PROPERTIES ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1" SKIP_RETURN_CODE 77)
+    endif()
   endif()
 endif()

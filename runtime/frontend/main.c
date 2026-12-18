@@ -24,6 +24,7 @@
 #include <time.h>
 
 #include "cpu/pn_cpu.h"
+#include "cpu/pn_gp.h"
 #include "cpu/pn_run.h"
 #include "gx/gx.h"
 #include "gx/gx_gles.h"
@@ -38,6 +39,7 @@ void hw_fifo_advance(size_t bytes);
 void hw_set_audio_sink(void (*sink)(const int16_t*, unsigned, unsigned));
 
 static volatile int quit;
+static int exit_status; /* 0 normal, 3 código sin recompilar, 4 juego terminó solo */
 static int wii_mode;
 static uint64_t quit_hold_ns;
 static SDL_Window* window;
@@ -73,6 +75,10 @@ static void gp_sink(const uint8_t* p, size_t n) {
         n -= chunk;
         SDL_CondSignal(ring_cond);
     }
+}
+
+int pn_gpu_busy(void) {
+    return atomic_load_explicit(&ring_r, memory_order_acquire) != atomic_load_explicit(&ring_w, memory_order_relaxed);
 }
 
 /* ---- puente GX -> hardware (avisos de la GPU) --------------------------------- */
@@ -111,17 +117,34 @@ static void vi_frame(void) {
     SDL_CondSignal(ring_cond);
 }
 
+/* el juego elige 32 o 48 kHz; el dispositivo se abre una vez y, si no
+ * coincide, SDL convierte (antes se ignoraba la tasa y 48 kHz sonaba lento) */
+static int audio_freq = 32000;
 static void audio_sink(const int16_t* be, unsigned frames, unsigned rate) {
-    (void)rate;
     if (!audio) return;
     static int16_t buf[2 * 8192];
+    static int16_t out[2 * 16384];
+    static SDL_AudioStream* conv;
+    static unsigned conv_rate;
     if (frames > 8192) frames = 8192;
     for (unsigned i = 0; i < 2 * frames; i++) {
         uint16_t v = (uint16_t)be[i];
         buf[i] = (int16_t)((v >> 8) | (v << 8));
     }
-    if (SDL_GetQueuedAudioSize(audio) < 32000u * 4u / 5u) /* menos de 200 ms en cola */
+    if (SDL_GetQueuedAudioSize(audio) >= (Uint32)audio_freq * 4u / 5u) return; /* ya hay 200 ms en cola */
+    if ((int)rate == audio_freq || !rate) {
         SDL_QueueAudio(audio, buf, frames * 4);
+        return;
+    }
+    if (!conv || conv_rate != rate) {
+        if (conv) SDL_FreeAudioStream(conv);
+        conv = SDL_NewAudioStream(AUDIO_S16LSB, 2, (int)rate, AUDIO_S16LSB, 2, audio_freq);
+        conv_rate = rate;
+        if (!conv) return;
+    }
+    if (SDL_AudioStreamPut(conv, buf, (int)(frames * 4)) != 0) return;
+    int got;
+    while ((got = SDL_AudioStreamGet(conv, out, sizeof out)) > 0) SDL_QueueAudio(audio, out, (Uint32)got);
 }
 
 /* ---- controles de la RG35XX H --------------------------------------------------- */
@@ -209,7 +232,10 @@ static PnGame game;
 static int cpu_thread(void* arg) {
     (void)arg;
     PnRunResult r = pn_run(&cpu, &game, &quit);
-    if (r == PN_RUN_MISS) fprintf(stderr, "el juego llegó a código sin recompilar; ver misses.txt\n");
+    if (r == PN_RUN_MISS) {
+        fprintf(stderr, "el juego llegó a código sin recompilar en %08X; ver misses.txt\n", (unsigned)cpu.pc);
+        exit_status = 3;
+    }
     quit = 1;
     SDL_CondSignal(ring_cond);
     return 0;
@@ -269,7 +295,10 @@ int main(int argc, char** argv) {
         snprintf(path, sizeof path, "%s/hooks.conf", data ? data : ".");
         if (hle_load_hooks(path) < 0) fprintf(stderr, "aviso: sin hooks.conf: no habrá RELs ni mando de Wii\n");
         snprintf(path, sizeof path, "%s/rels.bin", data ? data : ".");
-        if (hle_load_rels(path) < 0) fprintf(stderr, "aviso: sin rels.bin (el juego no carga módulos)\n");
+        int nr = hle_load_rels(path);
+        if (nr == HLE_RELS_MISSING) fprintf(stderr, "aviso: sin rels.bin (el juego no carga módulos)\n");
+        else if (nr == HLE_RELS_BAD) fprintf(stderr, "error: rels.bin dañado o de otra versión del kit: recompila\n");
+        else if (nr == HLE_RELS_NOMAP) fprintf(stderr, "error: no hay sitio para los RELs en la memoria del juego\n");
         PnMplsTuning t = {envf("PN_MPLS_YAW", 0.9f), envf("PN_MPLS_PITCH", 0.7f), envf("PN_MPLS_FOLLOW", 0.45f),
                           envf("PN_MPLS_SCALE", 9.55f), {0, 1, 2}, {envf("PN_MPLS_SX", 1), envf("PN_MPLS_SY", 1), envf("PN_MPLS_SZ", 1)}};
         hle_set_mpls_tuning(&t);
@@ -295,7 +324,7 @@ int main(int argc, char** argv) {
         if (SDL_IsGameController(i) && (pad = SDL_GameControllerOpen(i))) break;
     SDL_AudioSpec want = {.freq = 32000, .format = AUDIO_S16LSB, .channels = 2, .samples = 1024}, got;
     audio = SDL_OpenAudioDevice(NULL, 0, &want, &got, 0);
-    if (audio) SDL_PauseAudioDevice(audio, 0);
+    if (audio) { audio_freq = got.freq; SDL_PauseAudioDevice(audio, 0); }
 
     PnGlesConfig gc = {.screen_w = w, .screen_h = h, .efb_scale = scale, .texture_cache_mb = 96, .present = present};
     if (data) { snprintf(path, sizeof path, "%s/shaders", data); gc.shader_cache_dir = strdup(path); }
@@ -342,5 +371,8 @@ int main(int argc, char** argv) {
     gx_gles_shutdown();
     disc_close();
     SDL_Quit();
-    return 0;
+    fprintf(stderr, "gather pipe: sync %llu, mmio %llu, latencia %llu, entregas %llu\n",
+            (unsigned long long)pn_gp_stats.sync, (unsigned long long)pn_gp_stats.mmio,
+            (unsigned long long)pn_gp_stats.latency, (unsigned long long)pn_gp_stats.flushes);
+    return exit_status;
 }

@@ -97,7 +97,7 @@ Hallazgos al leer el código generado:
 1. **Cada acceso a memoria es una llamada a función** (`mem_read32(ctx, ea)`
    fuera de línea, con comparación de rangos y callbacks). En un A53 en orden
    es lo más caro del código generado. → `pn_cpu.h` lo vuelve en línea:
-   2.4× más rápido medido en el bucle de prueba del propio DolRecomp.
+   2.4× más rápido en una PC en el bucle de prueba de DolRecomp (1.40× de mediana en la auditoría independiente; no predice FPS en la H700).
 2. **`psq_l/psq_st` llama a `ldexp` por elemento**. → tabla de escalas.
 3. **La búsqueda de funciones es lineal por defecto** (`if` encadenados).
    Tiene un modo indexado escondido (`DOLRECOMP_DISPATCH_LOOKUP=indexed`) que

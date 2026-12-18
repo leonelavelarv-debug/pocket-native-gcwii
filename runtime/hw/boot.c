@@ -31,7 +31,10 @@ int boot_game(CPUState* cpu, int wii, PnBootInfo* info) {
     for (int i = 0; i < 18; i++) {
         uint32_t off = be32(dh + 4 * i), addr = be32(dh + 0x48 + 4 * i), size = be32(dh + 0x90 + 4 * i);
         if (!size || !addr) continue;
-        disc_read(dol_off + off, pn_host(addr), size);
+        if (disc_read(dol_off + off, pn_host(addr), size)) {
+            fprintf(stderr, "arranque: no se pudo leer la sección %d del DOL (%08X, %u bytes)\n", i, addr, size);
+            return -1;
+        }
         if (i < 7) {
             if (addr < tmin) tmin = addr;
             if (addr + size > tmax) tmax = addr + size;
@@ -66,7 +69,10 @@ int boot_game(CPUState* cpu, int wii, PnBootInfo* info) {
     put32(0x80000060u, 0x4E800020u);               /* gancho del depurador: blr */
     /* FST arriba de MEM1; el arena termina justo debajo */
     uint32_t fst_addr = (0x81800000u - fst_size) & ~31u;
-    if (fst_size) disc_read(fst_off, pn_host(fst_addr), fst_size);
+    if (fst_size && disc_read(fst_off, pn_host(fst_addr), fst_size)) {
+        fprintf(stderr, "arranque: no se pudo leer el FST\n");
+        return -1;
+    }
     put32(0x80000034u, fst_addr);
     put32(0x80000038u, fst_addr);
     put32(0x8000003Cu, fst_max);

@@ -218,6 +218,8 @@ typedef struct TexEntry {
     GLuint tex;
     size_t bytes;
     int from_efb;
+    uint64_t ram_hash; /* copias del EFB: huella de la RAM de destino al copiar */
+    uint32_t ram_len;
 } TexEntry;
 #define TEX_CAP 2048
 static TexEntry textures[TEX_CAP];
@@ -227,19 +229,57 @@ static size_t decode_cap;
 static void tex_free(TexEntry* e) {
     if (e->tex) glDeleteTextures(1, &e->tex);
     pn_gpu_stats.texture_bytes -= e->bytes;
+    if (e->from_efb) pn_gpu_stats.efb_copy_bytes -= e->bytes;
     memset(e, 0, sizeof *e);
 }
 
+/* Presupuesto común para texturas normales y copias del EFB.
+ * Una textura normal se puede volver a decodificar desde la RAM del juego;
+ * una copia del EFB solo existe en la GPU (no se escribe a RAM), así que
+ * expulsarla puede perder la única versión válida. Orden:
+ *   1. texturas normales no usadas en este cuadro, la más vieja primero;
+ *   2. copias del EFB sin uso en 120 cuadros;
+ *   3. por encima del tope duro (presupuesto × 1.5), cualquier copia vieja. */
+#define EFB_COPY_IDLE_FRAMES 120u
 static void tex_evict_if_needed(void) {
     size_t limit = (size_t)(cfg.texture_cache_mb > 0 ? cfg.texture_cache_mb : 96) << 20;
+    size_t hard = limit + limit / 2;
     while (pn_gpu_stats.texture_bytes > limit) {
         TexEntry* oldest = NULL;
-        for (unsigned i = 0; i < TEX_CAP; i++)
-            if (textures[i].tex && textures[i].used_frame < gx.frame && (!oldest || textures[i].used_frame < oldest->used_frame))
-                oldest = &textures[i];
-        if (!oldest) break;
+        for (unsigned i = 0; i < TEX_CAP; i++) {
+            TexEntry* e = &textures[i];
+            if (e->tex && !e->from_efb && e->used_frame < gx.frame && (!oldest || e->used_frame < oldest->used_frame))
+                oldest = e;
+        }
+        if (!oldest) {
+            int over_hard = pn_gpu_stats.texture_bytes > hard;
+            for (unsigned i = 0; i < TEX_CAP; i++) {
+                TexEntry* e = &textures[i];
+                if (e->tex && e->from_efb && e->used_frame < gx.frame &&
+                    (over_hard || gx.frame - e->used_frame > EFB_COPY_IDLE_FRAMES) &&
+                    (!oldest || e->used_frame < oldest->used_frame))
+                    oldest = e;
+            }
+            if (oldest) pn_gpu_stats.efb_copies_dropped++;
+        }
+        if (!oldest) break; /* todo se usa en este cuadro: se tolera el exceso */
         tex_free(oldest);
     }
+}
+
+/* Huella de la RAM donde el juego pidió la copia. Si la CPU la reescribe
+ * (otra textura cargada en el mismo sitio), la copia ya no es válida. */
+static uint64_t efb_dest_hash(uint32_t addr, uint32_t len) {
+    const uint8_t* p = gx_guest_ptr(addr);
+    return p ? gx_hash64(p, len, 0xEFB) : 0;
+}
+static int efb_copy_still_valid(TexEntry* e) {
+    if (e->checked_frame == gx.frame) return 1; /* una comprobación por cuadro */
+    e->checked_frame = gx.frame;
+    if (efb_dest_hash(e->addr, e->ram_len) == e->ram_hash) return 1;
+    pn_gpu_stats.efb_copies_overwritten++;
+    tex_free(e);
+    return 0;
 }
 
 static TexEntry* tex_slot(uint32_t addr) {
@@ -271,7 +311,7 @@ static GLuint bind_texture(unsigned map) {
     uint32_t tlut_key = paletted ? (tlut_off | (tlut_fmt << 20)) : 0;
 
     glActiveTexture(GL_TEXTURE0 + map);
-    if (e->tex && e->addr == addr && e->from_efb) {
+    if (e->tex && e->addr == addr && e->from_efb && efb_copy_still_valid(e)) {
         /* copia del EFB: ya vive en la GPU */
         e->used_frame = gx.frame;
         glBindTexture(GL_TEXTURE_2D, e->tex);
@@ -400,7 +440,14 @@ static void update_ps_uniforms(void) {
     psu.fog_color[0] = (float)GX_BITS(fc, 16, 8) / 255.f;
     psu.fog_color[1] = (float)GX_BITS(fc, 8, 8) / 255.f;
     psu.fog_color[2] = (float)GX_BITS(fc, 0, 8) / 255.f;
-    psu.dst_alpha[0] = (float)GX_BITS(gx.bp[0x42], 8, 1);
+    /* Alfa de destino constante (PE_DSTALPHA): el GX la escribe en el EFB pero
+     * mezcla con el alfa real del TEV. Sin mezcla de doble origen (GLES 3.0
+     * en Mali) no se pueden tener las dos: si la mezcla lee el alfa de origen,
+     * gana el color correcto y el alfa guardado queda aproximado. */
+    uint32_t cm = gx.bp[0x41];
+    unsigned sf = GX_BITS(cm, 8, 3), df = GX_BITS(cm, 5, 3);
+    int blend_reads_src_alpha = GX_BITS(cm, 0, 1) && !GX_BITS(cm, 11, 1) && (sf == 4 || sf == 5 || df == 4 || df == 5);
+    psu.dst_alpha[0] = blend_reads_src_alpha ? 0.f : (float)GX_BITS(gx.bp[0x42], 8, 1);
     psu.dst_alpha[1] = (float)GX_BITS(gx.bp[0x42], 0, 8) / 255.f;
     glBindBuffer(GL_UNIFORM_BUFFER, ubo_ps);
     glBufferData(GL_UNIFORM_BUFFER, sizeof psu, &psu, GL_STREAM_DRAW);
@@ -421,7 +468,7 @@ static void on_bp(uint32_t reg, uint32_t old) {
             else { tev_reg[i][0] = lo; tev_reg[i][3] = hi; }
         }
         psu_dirty = 1;
-    } else if (reg == 0xF3 || (reg >= 0xEE && reg <= 0xF2) || reg == 0x42) {
+    } else if (reg == 0xF3 || (reg >= 0xEE && reg <= 0xF2) || reg == 0x42 || reg == 0x41) {
         psu_dirty = 1;
     }
 }
@@ -501,14 +548,20 @@ static void apply_viewport_scissor(void) {
 
 /* ---- lotes ------------------------------------------------------------------------ */
 enum { CLASS_TRIS, CLASS_LINES, CLASS_POINTS };
+/* Un lote acumula dibujos compatibles en RAM y se sube de una vez al
+ * hacer flush: un solo mapeo de VBO y uno de IBO por lote (antes eran dos
+ * por dibujo). El lote guarda su PROPIA copia del formato: el plan del
+ * VAT se reconstruye en el mismo sitio cuando cambia el VCD, y un puntero
+ * hacía que el lote pendiente se enviara con el formato del dibujo
+ * siguiente (12 bytes por vértice leídos con paso 16). */
+static uint8_t stage_v[VBO_SIZE];
+static uint16_t stage_i[IBO_SIZE / 2];
 static struct {
     int active, cls;
-    uint32_t fmt_key;
-    const GxHostFormat* fmt;
-    size_t vbase;    /* bytes en el VBO donde empieza el lote */
-    unsigned verts;  /* vértices en el lote */
-    size_t ibase;    /* bytes en el IBO */
-    unsigned indices;
+    GxHostFormat fmt; /* copia inmutable */
+    size_t vbytes;    /* bytes de vértices en stage_v */
+    unsigned verts;   /* vértices en el lote */
+    unsigned indices; /* índices en stage_i */
 } batch;
 
 static void bind_attributes(const GxHostFormat* f, size_t base) {
@@ -523,13 +576,30 @@ static void bind_attributes(const GxHostFormat* f, size_t base) {
 }
 
 static void flush_batch(void) {
-    if (!batch.active || !batch.indices) { batch.active = 0; return; }
-    glBindBuffer(GL_ARRAY_BUFFER, vbo);
-    bind_attributes(batch.fmt, batch.vbase);
-    GLenum mode = batch.cls == CLASS_TRIS ? GL_TRIANGLES : batch.cls == CLASS_LINES ? GL_LINES : GL_POINTS;
-    glDrawElements(mode, (GLsizei)batch.indices, GL_UNSIGNED_SHORT, (const void*)batch.ibase);
-    pn_gpu_stats.batches++;
+    if (batch.active && batch.indices && batch.vbytes) {
+        size_t ib = (size_t)batch.indices * 2;
+        void* v = stream_map(GL_ARRAY_BUFFER, vbo, VBO_SIZE, &vbo_pos, batch.vbytes);
+        if (v) {
+            memcpy(v, stage_v, batch.vbytes);
+            glUnmapBuffer(GL_ARRAY_BUFFER);
+            size_t vbase = vbo_pos;
+            vbo_pos += batch.vbytes;
+            void* i = stream_map(GL_ELEMENT_ARRAY_BUFFER, ibo, IBO_SIZE, &ibo_pos, ib);
+            if (i) {
+                memcpy(i, stage_i, ib);
+                glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+                glBindBuffer(GL_ARRAY_BUFFER, vbo);
+                bind_attributes(&batch.fmt, vbase);
+                GLenum mode = batch.cls == CLASS_TRIS ? GL_TRIANGLES : batch.cls == CLASS_LINES ? GL_LINES : GL_POINTS;
+                glDrawElements(mode, (GLsizei)batch.indices, GL_UNSIGNED_SHORT, (const void*)ibo_pos);
+                ibo_pos += ib;
+                pn_gpu_stats.batches++;
+            }
+        }
+    }
     batch.active = 0;
+    batch.vbytes = 0;
+    batch.verts = batch.indices = 0;
 }
 
 static unsigned index_count(unsigned prim, unsigned n) {
@@ -593,39 +663,32 @@ static void bind_state_for_draw(const GxDraw* d) {
     gx.dirty = 0;
 }
 
+static int same_format(const GxHostFormat* a, const GxHostFormat* b) {
+    return a->key == b->key && a->stride == b->stride && memcmp(a->offset, b->offset, sizeof a->offset) == 0 &&
+           memcmp(a->components, b->components, sizeof a->components) == 0;
+}
+
 static void gles_draw(const GxDraw* d) {
     pn_gpu_stats.draws++;
     int cls = (d->primitive == GX_LINES || d->primitive == GX_LINESTRIP) ? CLASS_LINES : d->primitive == GX_POINTS ? CLASS_POINTS : CLASS_TRIS;
     unsigned nidx = index_count(d->primitive, d->count);
     if (!nidx) return;
     size_t vbytes = (size_t)d->count * d->fmt->stride;
-    /* ¿se puede añadir al lote actual? mismo estado, mismo formato, misma clase */
-    int join = batch.active && gx.dirty == 0 && !psu_dirty && batch.fmt_key == d->fmt->key && batch.fmt == d->fmt &&
-               batch.cls == cls && batch.verts + d->count <= 65535 && vbo_pos + vbytes <= VBO_SIZE &&
-               ibo_pos + nidx * 2 <= IBO_SIZE && vbo_pos == batch.vbase + (size_t)batch.verts * d->fmt->stride;
+    if (vbytes > VBO_SIZE || (size_t)nidx * 2 > IBO_SIZE) return; /* no cabe ni solo */
+    /* ¿se puede añadir al lote actual? mismo estado, mismo formato completo, misma clase */
+    int join = batch.active && gx.dirty == 0 && !psu_dirty && batch.cls == cls && same_format(&batch.fmt, d->fmt) &&
+               batch.verts + d->count <= 65535 && batch.vbytes + vbytes <= VBO_SIZE &&
+               ((size_t)batch.indices + nidx) * 2 <= IBO_SIZE;
     if (!join) {
         flush_batch();
         bind_state_for_draw(d);
+        batch.active = 1;
+        batch.cls = cls;
+        batch.fmt = *d->fmt;
     }
-    void* vdst = stream_map(GL_ARRAY_BUFFER, vbo, VBO_SIZE, &vbo_pos, vbytes);
-    if (!vdst) return;
-    memcpy(vdst, d->vertices, vbytes);
-    glUnmapBuffer(GL_ARRAY_BUFFER);
-    if (!join || vbo_pos == 0) {
-        flush_batch();
-        batch.active = 1; batch.cls = cls; batch.fmt = d->fmt; batch.fmt_key = d->fmt->key;
-        batch.vbase = vbo_pos; batch.verts = 0;
-        if (ibo_pos + nidx * 2 > IBO_SIZE) ibo_pos = IBO_SIZE; /* forzar vuelta */
-        batch.indices = 0;
-        batch.ibase = 0; /* se fija al escribir los índices */
-    }
-    uint16_t* idst = stream_map(GL_ELEMENT_ARRAY_BUFFER, ibo, IBO_SIZE, &ibo_pos, nidx * 2);
-    if (!idst) return;
-    if (batch.indices == 0) batch.ibase = ibo_pos;
-    write_indices(idst, d->primitive, d->count, batch.verts);
-    glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
-    vbo_pos += vbytes;
-    ibo_pos += nidx * 2;
+    memcpy(stage_v + batch.vbytes, d->vertices, vbytes);
+    write_indices(stage_i + batch.indices, d->primitive, d->count, batch.verts);
+    batch.vbytes += vbytes;
     batch.verts += d->count;
     batch.indices += nidx;
 }
@@ -672,14 +735,21 @@ static void gles_efb_copy(void) {
         int tw = half ? sw / 2 : sw, th = half ? sh / 2 : sh;
         TexEntry* e = tex_slot(dest);
         if (e->tex && (!e->from_efb || e->w != (unsigned)tw || e->h != (unsigned)th)) tex_free(e);
-        if (!e->tex) {
+        int fresh = !e->tex;
+        if (fresh) {
             glGenTextures(1, &e->tex);
             glBindTexture(GL_TEXTURE_2D, e->tex);
             glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, (GLsizei)(tw * s), (GLsizei)(th * s));
             e->bytes = (size_t)(tw * s) * (size_t)(th * s) * 4;
             pn_gpu_stats.texture_bytes += e->bytes;
+            pn_gpu_stats.efb_copy_bytes += e->bytes;
         }
         e->addr = dest; e->w = (unsigned)tw; e->h = (unsigned)th; e->from_efb = 1; e->used_frame = gx.frame;
+        e->ram_len = (uint32_t)tw * (uint32_t)th * 2u; /* 16 bits por texel: el caso común */
+        if (e->ram_len > 4096u) e->ram_len = 4096u;
+        e->ram_hash = efb_dest_hash(dest, e->ram_len);
+        e->checked_frame = gx.frame;
+        if (fresh) tex_evict_if_needed(); /* la copia nueva está en uso: no se expulsa a sí misma */
         static GLuint copy_fbo;
         if (!copy_fbo) glGenFramebuffers(1, &copy_fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, copy_fbo);

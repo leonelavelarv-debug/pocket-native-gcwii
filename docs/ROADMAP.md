@@ -21,6 +21,10 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.4: correcciones de la auditoría del 18-12-2026 (ver docs/AUDITORIA-0.2.4.md):
+  guardados NAND seguros, gather pipe entregado en sync/esperas, RELs con base no
+  alineada a página, formato propio por lote, presupuesto común con copias del EFB,
+  kit con CPU explícita, huellas de contenido y `--solo-runtime`
 - [x] 0.2.3: GLES por pkg-config o libGLESv2.so.2 (Debian 12)
 - [x] 0.2.2: imagen Docker en Debian 12 (bullseye ya no se descarga)
 - [x] 0.2.1: RELs a menos de 32 MiB del DOL (relbase + parche 0003), arregla "REL24 relocation target is out of range"
@@ -36,6 +40,11 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [ ] mipmaps y LOD; TEV indirecto (agua, distorsión); logic ops aproximadas
 - [ ] copias del EFB a RAM bajo demanda (`efb_copy_to_ram` en el perfil)
 - [ ] UBO en anillo con `glBindBufferRange` en vez de `glBufferData` por cambio
+- [ ] subir solo las matrices que cambian (hoy cada cambio sube el bloque entero)
+- [ ] VI: tomar 50/60 Hz de los registros que programa el juego, no de la letra del ID
+- [ ] contar cuadros distintos y avances de lógica, no solo presentaciones XFB
+- [ ] índice de alias de código: construirlo en la PC (hoy ~16 MiB en el primer fallo)
+- [ ] alfa de destino exacto con mezcla de origen (requiere dos pasadas sin doble origen)
 
 ## Fase 3 — audio
 

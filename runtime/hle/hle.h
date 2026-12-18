@@ -14,6 +14,8 @@ extern "C" {
  * con pn_sigscan.py). Los nombres conocidos están en hle.c. */
 int hle_load_hooks(const char* path);
 /* rels.bin: imágenes de RELs ya reubicadas a su dirección fija (kit). */
+/* >= 0: módulos cargados; si no, HLE_RELS_* */
+enum { HLE_RELS_MISSING = -1, HLE_RELS_BAD = -2, HLE_RELS_NOMAP = -3 };
 int hle_load_rels(const char* path);
 
 /* Lo llama el código generado (parche 0002 de DolRecomp). */

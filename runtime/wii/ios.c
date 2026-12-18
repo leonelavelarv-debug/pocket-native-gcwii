@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 /* ---- memoria del invitado ------------------------------------------------- */
@@ -62,7 +63,7 @@ int ios_irq_pending(void) { return (irq_flag & irq_mask & IRQ_IPC) != 0; }
 
 /* ---- descriptores -------------------------------------------------------------- */
 enum { D_FREE, D_DI, D_FS, D_ES, D_STM_IMM, D_STM_EVT, D_NULL_HOLD, D_FILE };
-typedef struct Fd { int kind; FILE* f; char host[1200]; long size; } Fd;
+typedef struct Fd { int kind; FILE* f; char host[1200]; long size; int written; } Fd;
 static Fd fds[32];
 
 static int new_fd(int kind) {
@@ -169,6 +170,44 @@ void ios_init(const char* nand_dir, const char* id, int language) {
 /* ---- /dev/fs --------------------------------------------------------------------- */
 #define FS_EEXIST (-105)
 #define FS_ENOENT (-106)
+#define FS_ENOSPC (-108)
+#define FS_EUNKNOWN (-117)
+
+/* vuelca a la SD el directorio que contiene el archivo (la entrada nueva) */
+static void sync_parent(const char* file) {
+    char dir[1200];
+    snprintf(dir, sizeof dir, "%s", file);
+    char* slash = strrchr(dir, '/');
+    if (!slash) return;
+    *slash = 0;
+    int d = open(dir[0] ? dir : "/", O_RDONLY);
+    if (d >= 0) { fsync(d); close(d); }
+}
+/* Renombrado seguro para los guardados.
+ * Nunca se borra el destino antes de tener el origen: rename() de POSIX
+ * reemplaza de forma atómica (también en vfat y exfat de Linux). Si el
+ * sistema de archivos se niega a reemplazar, el destino viejo se aparta
+ * como .pnbak y se restaura si el cambio falla. Así sobrevive siempre la
+ * versión anterior o la nueva completa. */
+static int nand_rename(const char* from, const char* to) {
+    struct stat st;
+    if (stat(from, &st) != 0) return FS_ENOENT; /* el destino queda intacto */
+    mkdirs_for(to);
+    if (rename(from, to) == 0) { sync_parent(to); return 0; }
+    if (errno != EEXIST && errno != ENOTEMPTY && errno != EPERM && errno != EACCES) return FS_EUNKNOWN;
+    char bak[1300];
+    snprintf(bak, sizeof bak, "%s.pnbak", to);
+    remove(bak);
+    if (rename(to, bak) != 0) return FS_EUNKNOWN;
+    if (rename(from, to) != 0) {
+        rename(bak, to); /* deshacer: el guardado anterior vuelve a su sitio */
+        return FS_EUNKNOWN;
+    }
+    remove(bak);
+    sync_parent(to);
+    return 0;
+}
+
 static int fs_ioctl(uint32_t cmd, uint32_t in, uint32_t out, uint32_t outlen) {
     char p[80], host[1200];
     switch (cmd) {
@@ -202,9 +241,7 @@ static int fs_ioctl(uint32_t cmd, uint32_t in, uint32_t out, uint32_t outlen) {
         guest_str(in, p, 64);
         guest_str(in + 64, p2, 64);
         if (nand_path(p, host, sizeof host) || nand_path(p2, host2, sizeof host2)) return -101;
-        mkdirs_for(host2);
-        remove(host2);
-        return rename(host, host2) == 0 ? 0 : FS_ENOENT;
+        return nand_rename(host, host2);
     }
     case 13: return 0; /* Shutdown */
     default: return 0;
@@ -337,14 +374,31 @@ static int handle(uint32_t a) {
         break;
     }
     case 2: /* close */
-        if (fd && fd->kind == D_FILE && fd->f) fclose(fd->f);
+        if (fd && fd->kind == D_FILE && fd->f) {
+            /* un guardado no está a salvo hasta llegar a la SD */
+            if (fd->written) {
+                if (fflush(fd->f) != 0 || fsync(fileno(fd->f)) != 0) result = FS_ENOSPC;
+            }
+            if (fclose(fd->f) != 0 && result == 0) result = FS_ENOSPC;
+            fd->f = NULL;
+        }
         if (fd) fd->kind = D_FREE;
         break;
     case 3: case 4: /* read / write */
         if (fd && fd->kind == D_FILE && fd->f) {
             uint32_t buf = R32(a + 0x0C), len = R32(a + 0x10);
             if (cmd == 3) result = (int32_t)fread(pn_host(buf), 1, len, fd->f);
-            else { result = (int32_t)fwrite(pn_host(buf), 1, len, fd->f); fflush(fd->f); }
+            else {
+                size_t w = fwrite(pn_host(buf), 1, len, fd->f);
+                fd->written = 1;
+                if (fflush(fd->f) != 0 || w < len) {
+                    /* SD llena o error de E/S: no fingir que se escribió */
+                    clearerr(fd->f);
+                    result = w ? (int32_t)w : FS_ENOSPC;
+                } else result = (int32_t)w;
+                long pos = ftell(fd->f);
+                if (pos > fd->size) fd->size = pos;
+            }
         } else result = -4;
         break;
     case 5: /* seek */
@@ -361,7 +415,13 @@ static int handle(uint32_t a) {
         case D_DI: result = di_ioctl(ic, in, out, outlen); break;
         case D_FS: result = fs_ioctl(ic, in, out, outlen); break;
         case D_FILE:
-            if (ic == 11 && outlen >= 8) { W32(out, (uint32_t)fd->size); W32(out + 4, (uint32_t)ftell(fd->f)); }
+            if (ic == 11 && outlen >= 8) { /* GetFileStats: tamaño real, también tras escribir */
+                struct stat st;
+                fflush(fd->f);
+                if (fstat(fileno(fd->f), &st) == 0) fd->size = (long)st.st_size;
+                W32(out, (uint32_t)fd->size);
+                W32(out + 4, (uint32_t)ftell(fd->f));
+            }
             result = 0;
             break;
         case D_STM_EVT: case D_NULL_HOLD: return 0; /* retenida */

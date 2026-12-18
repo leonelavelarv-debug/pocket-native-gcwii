@@ -12,7 +12,7 @@ para 3DS: todo lo pesado en la PC, solo lo indispensable en la consola.
 
 > No trae código, datos ni shaders de Nintendo. Necesitas tu propio disco.
 
-## Estado (0.2.0)
+## Estado (0.2.4)
 
 Base completa y probada en la PC; **todavía sin juego comercial arrancado**.
 Ver [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -24,13 +24,16 @@ Ver [docs/ROADMAP.md](docs/ROADMAP.md).
 | GPU: FIFO, vértices, texturas, TEV→GLSL ES, GLES 3.0 | ✅ fase 1 (sin TEV indirecto ni mipmaps) |
 | Disco: ISO de GC, carpeta extraída de GC/Wii | ✅ |
 | Wii: IOS (disco, NAND, SYSCONF), RELs en dirección fija, Wiimote/Nunchuk/MotionPlus sintéticos | ✅ 0.2.0 |
+| Correcciones de la auditoría del 18-12-2026 (guardados, gather pipe, RELs, lotes, EFB) | ✅ 0.2.4 ([detalle](docs/AUDITORIA-0.2.4.md)) |
 | Zelda Skyward Sword (SOUP01): perfil, controles, búsqueda de funciones | ✅ listo para la primera prueba |
 | Audio (AX) | ⏳ fase 3 |
 
 ## Por qué es rápido en la H700
 
 - Cada `lwz` del juego es un `ldr` + `rev` en línea (DolRecomp llama a una
-  función por acceso): **2.4× más rápido** en su propio bucle de prueba.
+  función por acceso). En el microbenchmark de cargas: 2.4× en una PC y
+  **1.40× (mediana de 7)** en la auditoría independiente. Es un bucle pequeño
+  y repetido: indica la dirección, no predice FPS en la Cortex-A53.
 - Una sola vista física de la RAM: sin los errores de alias de los espejos.
 - Shaders especializados por configuración de TEV, en fp16 (`mediump`).
 - Dibujos agrupados en lotes, buffers sin sincronización, texturas de 16 bits.

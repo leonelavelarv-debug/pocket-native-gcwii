@@ -2,7 +2,7 @@
 
 ## Requisitos (PC con Windows 11)
 
-- WSL2 con Ubuntu: `sudo apt install build-essential cmake ninja-build git xxd`
+- WSL2 con Ubuntu: `sudo apt install build-essential cmake ninja-build git rsync`
 - Docker Desktop con integración de WSL (trae qemu para ARM64)
 - Opcional para validar shaders: `sudo apt install glslang-tools`
 
@@ -48,6 +48,23 @@ alguna función del SDK, expórtala desde Dolphin y pásala con
 Sale todo en `out/ports/`. Un perfil en `titles/<ID>/profile.conf` (copia
 `titles/_ejemplo`) ajusta escala, energía y precisión de float.
 
+### Volver a compilar
+
+El kit guarda una huella del contenido (disco, ganchos, DolRecomp, parches y
+kit). Si nada cambió, no regenera el C; si algo cambió, solo reemplaza los
+archivos distintos y ninja recompila únicamente esos.
+
+Para actualizar Pocket Native sin rehacer el juego (lo normal al pasar de una
+versión a otra), usa `--solo-runtime`: reutiliza `work/<ID>` y solo compila
+el runtime y enlaza. Bajo qemu son minutos, no horas:
+
+```bash
+kit/build-game.sh /mnt/c/juegos/SOUP01 --wii --solo-runtime
+```
+
+En Wii, el kit se detiene si no encuentra `OSLink` o `KPADRead` (sin ellos no
+cargan los módulos o no hay mando). `PN_ALLOW_MISSING_HOOKS=1` lo deja seguir.
+
 ## 4. En la consola
 
 1. Copia `out/ports/*` a `ports/` de la tarjeta (SD2 en Knulli si usas dos).
@@ -55,7 +72,9 @@ Sale todo en `out/ports/`. Un perfil en `titles/<ID>/profile.conf` (copia
    carpeta con `sys/` y `files/`).
 3. Arranca "Mi Juego" desde Ports.
 4. Si algo falla, el registro está en `ports/pocketnative-gcw/data/<ID>/log.txt`
-   y las direcciones sin código en `misses.txt`.
+   y las direcciones sin código en `misses.txt`. La cabecera del registro dice
+   la escala efectiva, la energía, la afinidad de núcleos y las variables `PN_*`;
+   al final aparece el código de salida (3 = código sin recompilar).
 
 ## 5. Subirlo a GitHub desde Termux
 

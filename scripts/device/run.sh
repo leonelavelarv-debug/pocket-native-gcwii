@@ -7,8 +7,10 @@ data="$dir/data/$id"
 mkdir -p "$data/shaders"
 # el disco: la carpeta extraída o la primera ISO/GCM que haya
 disc="$dir/games/$id"
-iso=$(ls "$disc"/*.iso "$disc"/*.gcm 2>/dev/null | head -1)
-[ -n "$iso" ] && disc="$iso"
+shopt -s nullglob nocaseglob
+images=("$disc"/*.iso "$disc"/*.gcm)
+shopt -u nullglob nocaseglob
+[ ${#images[@]} -gt 0 ] && disc="${images[0]}"
 # ajustes del juego (profile.conf: scale=, power=)
 power=performance
 if [ -f "$data/profile.conf" ]; then
@@ -25,8 +27,18 @@ args=(--scale "$scale" --data "$data")
 "$dir/power.sh" "$power"
 # un núcleo menos ocupado por el sistema: el hilo del CPU va al 3, la GPU al 2
 command -v taskset >/dev/null && pin="taskset -c 2,3" || pin=""
-$pin "$dir/bin/$id/pocket-native-gcw" "$disc" "${args[@]}" > "$data/log.txt" 2>&1
+{
+    echo "pocket-native-gcw $id | disco: $disc"
+    echo "escala efectiva: $scale (perfil > lanzador) | energía: $power | afinidad: ${pin:-ninguna}"
+    env | grep -E '^PN_' | sort
+    echo "----"
+} > "$data/log.txt"
+$pin "$dir/bin/$id/pocket-native-gcw" "$disc" "${args[@]}" >> "$data/log.txt" 2>&1
 status=$?
-[ $status -ne 0 ] && { echo "salida $status"; dmesg | grep -iE "segv|fault|killed" | tail -5; } >> "$data/log.txt"
+case $status in
+    0) ;;
+    3) echo "salida 3: el juego llegó a código sin recompilar (ver misses.txt)" >> "$data/log.txt" ;;
+    *) { echo "salida $status"; dmesg 2>/dev/null | grep -iE "segv|fault|killed" | tail -5; } >> "$data/log.txt" ;;
+esac
 "$dir/power.sh" normal
-exit 0
+exit $status

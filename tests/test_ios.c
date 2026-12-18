@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { failures++; fprintf(stderr, "FALLA %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -88,6 +89,45 @@ int main(void) {
     memset(pn_host(REQ), 0, 0x40);
     W(REQ, 3); W(REQ + 8, (uint32_t)f); W(REQ + 0x0C, 0x10107000u); W(REQ + 0x10, 6);
     CHECK(ipc() == 6 && strcmp((char*)pn_host(0x10107000u), "Hylia") == 0);
+    /* GetFileStats tras escribir: el tamaño es el real, no el de la apertura */
+    memset(pn_host(0x10107100u), 0xEE, 8);
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 6); W(REQ + 8, (uint32_t)f); W(REQ + 0x0C, 11); W(REQ + 0x18, 0x10107100u); W(REQ + 0x1C, 8);
+    CHECK(ipc() == 0);
+    CHECK(R(0x10107100u) == 6);
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 2); W(REQ + 8, (uint32_t)f);
+    CHECK(ipc() == 0);
+
+    /* Rename con origen ausente: error y el guardado anterior SIGUE ahí */
+    memset(pn_host(0x10104100u), 0, 0x80);
+    put_str(0x10104100u, "/tmp/wiiking2.tmp");
+    put_str(0x10104140u, "/title/00010000/534f5550/data/wiiking2.sav");
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 6); W(REQ + 8, (uint32_t)fs); W(REQ + 0x0C, 8); W(REQ + 0x10, 0x10104100u); W(REQ + 0x14, 0x80);
+    CHECK(ipc() == -106);
+    {
+        FILE* sv = fopen("/tmp/pn_nand/title/00010000/534f5550/data/wiiking2.sav", "rb");
+        char b[8] = {0};
+        CHECK(sv != NULL);
+        if (sv) { CHECK(fread(b, 1, 6, sv) == 6); fclose(sv); }
+        CHECK(strcmp(b, "Hylia") == 0);
+    }
+    /* Rename de un temporal real sobre un guardado existente: queda el nuevo completo */
+    {
+        if (system("mkdir -p /tmp/pn_nand/tmp && printf 'Skyloft' > /tmp/pn_nand/tmp/wiiking2.tmp") != 0) failures++;
+        memset(pn_host(REQ), 0, 0x40);
+        W(REQ, 6); W(REQ + 8, (uint32_t)fs); W(REQ + 0x0C, 8); W(REQ + 0x10, 0x10104100u); W(REQ + 0x14, 0x80);
+        CHECK(ipc() == 0);
+        FILE* sv = fopen("/tmp/pn_nand/title/00010000/534f5550/data/wiiking2.sav", "rb");
+        char b[16] = {0};
+        CHECK(sv != NULL);
+        if (sv) { CHECK(fread(b, 1, sizeof b - 1, sv) == 7); fclose(sv); }
+        CHECK(strcmp(b, "Skyloft") == 0);
+        CHECK(access("/tmp/pn_nand/tmp/wiiking2.tmp", F_OK) != 0);
+        CHECK(access("/tmp/pn_nand/title/00010000/534f5550/data/wiiking2.sav.pnbak", F_OK) != 0);
+    }
+
     /* un archivo que no existe */
     put_str(0x10105100u, "/title/00010000/534f5550/data/nada.bin");
     memset(pn_host(REQ), 0, 0x40);

@@ -7,6 +7,7 @@
  */
 #define _GNU_SOURCE
 #include "pn_cpu.h"
+#include "pn_gp.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -114,13 +115,27 @@ int pn_mem_init(PnConsole console) {
     return 0;
 }
 
+static int overlaps(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) { return a0 < b1 && b0 < a1; }
+
+/* Mapea una zona extra (los RELs en dirección fija). La base que elige el kit
+ * va alineada a 0x100, no a página: se mapea desde el inicio de la página que
+ * la contiene hasta el final de la última, sin mover las direcciones de enlace.
+ * MAP_FIXED pisaría sin avisar lo que ya hubiera ahí, así que se rechaza
+ * cualquier solape con MEM1, MEM2 o L2C. */
 int pn_mem_map_extra(uint32_t phys, uint32_t size) {
     phys &= PN_CANON_MASK;
-    if (!reservation || (uint64_t)phys + size > 0x40000000ull) return -1;
-    size = (size + (uint32_t)page_size - 1) & ~((uint32_t)page_size - 1);
-    void* want = PN_BASE + phys;
-    void* got = mmap(want, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-    return got == want ? 0 : -1;
+    if (!reservation || !size) return PN_MAP_EINVAL;
+    uint64_t ps = (uint64_t)page_size;
+    uint64_t start = (uint64_t)phys & ~(ps - 1);
+    uint64_t end = ((uint64_t)phys + size + ps - 1) & ~(ps - 1);
+    if (end > 0x40000000ull) return PN_MAP_ERANGE;
+    if (overlaps(start, end, 0, PN_MEM1_SIZE) || overlaps(start, end, PN_L2C_BASE, PN_L2C_BASE + PN_L2C_SIZE) ||
+        (pn_mem.mem2 && overlaps(start, end, 0x10000000u, 0x10000000ull + PN_MEM2_SIZE)))
+        return PN_MAP_EOVERLAP;
+    void* want = PN_BASE + start;
+    void* got = mmap(want, (size_t)(end - start), PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+    return got == want ? 0 : PN_MAP_EMMAP;
 }
 
 void pn_mem_shutdown(void) {
@@ -148,8 +163,11 @@ static void (*gp_sink)(const uint8_t*, size_t);
 
 void pn_gp_set_sink(void (*sink)(const uint8_t*, size_t)) { gp_sink = sink; }
 
+PnGpStats pn_gp_stats;
+
 void pn_gp_flush(void) {
     size_t n = (size_t)(pn_gp.wp - pn_gp.start);
+    if (n) pn_gp_stats.flushes++;
     if (n && gp_sink) gp_sink(pn_gp.start, n);
     pn_gp.wp = pn_gp.start;
 }

@@ -20,7 +20,10 @@ int main(void) {
     fclose(f);
     CHECK(hle_load_hooks("/tmp/pn_hooks_w.conf") == 3);
     CPUState c;
+    memset(&c, 0, sizeof c);
     pn_cpu_attach(&c);
+    const uint64_t FRAME = 1012500u; /* 1/60 s de timebase de Wii (60.75 MHz) */
+    c.timebase = FRAME;
     const uint32_t S = 0x90200000u, RES = 0x90201000u, TYPE = 0x90201004u;
 
     PnWiiInput in = {0};
@@ -36,19 +39,44 @@ int main(void) {
     /* segundo cuadro: A sigue apretado (no es trig), Z soltado (release) */
     in.buttons = WB_A;
     hle_set_wii_input(&in);
+    c.timebase += FRAME;
     c.gpr[3] = 0; c.gpr[4] = S; c.gpr[6] = RES;
     dolrecomp_host_hook(&c, 0x80002000u);
     CHECK(R(S) == WB_A && R(S + 4) == 0 && R(S + 8) == WB_Z);
     /* tajo: stick derecho a la derecha de golpe -> giro grande en guiñada */
     in.rx = 1.f;
     hle_set_wii_input(&in);
-    c.gpr[3] = 0; c.gpr[4] = S; c.gpr[6] = RES;
+    c.timebase += FRAME;
+    c.gpr[3] = 0; c.gpr[4] = S; c.gpr[5] = 16; c.gpr[6] = RES;
     dolrecomp_host_hook(&c, 0x80002000u);
-    float yaw_rate = F(S + 0xB4);
+    float yaw_rate = F(S + 0xB4), basis = F(S + 0xC8);
     CHECK(fabsf(yaw_rate) > 1.f);
+    /* el juego vuelve a leer en el mismo cuadro: misma pose, misma velocidad
+     * (antes la espada avanzaba otra vez y el tajo salía distinto) */
+    c.gpr[3] = 0; c.gpr[4] = S; c.gpr[5] = 16; c.gpr[6] = RES;
+    dolrecomp_host_hook(&c, 0x80002000u);
+    CHECK(F(S + 0xB4) == yaw_rate && F(S + 0xC8) == basis);
+    /* pedir 0 muestras no escribe nada */
+    memset(pn_host(S), 0xEE, 4);
+    c.gpr[3] = 0; c.gpr[4] = S; c.gpr[5] = 0; c.gpr[6] = RES;
+    dolrecomp_host_hook(&c, 0x80002000u);
+    CHECK(c.gpr[3] == 0 && R(S) == 0xEEEEEEEEu);
     /* manteniendo la pose, la velocidad baja */
-    for (int i = 0; i < 20; i++) { c.gpr[3] = 0; c.gpr[4] = S; dolrecomp_host_hook(&c, 0x80002000u); }
+    for (int i = 0; i < 20; i++) { c.timebase += FRAME; c.gpr[3] = 0; c.gpr[4] = S; c.gpr[5] = 16; dolrecomp_host_hook(&c, 0x80002000u); }
     CHECK(fabsf(F(S + 0xB4)) < 0.05f);
+    /* misma trayectoria a 60 y a 30 lecturas por segundo */
+    {
+        float pose60, pose30;
+        in.rx = -1.f; hle_set_wii_input(&in);
+        for (int i = 0; i < 6; i++) { c.timebase += FRAME; c.gpr[3] = 0; c.gpr[4] = S; c.gpr[5] = 16; dolrecomp_host_hook(&c, 0x80002000u); }
+        pose60 = F(S + 0xC8);
+        in.rx = 1.f; hle_set_wii_input(&in);
+        for (int i = 0; i < 40; i++) { c.timebase += FRAME; c.gpr[3] = 0; c.gpr[4] = S; c.gpr[5] = 16; dolrecomp_host_hook(&c, 0x80002000u); }
+        in.rx = -1.f; hle_set_wii_input(&in);
+        for (int i = 0; i < 3; i++) { c.timebase += 2 * FRAME; c.gpr[3] = 0; c.gpr[4] = S; c.gpr[5] = 16; dolrecomp_host_hook(&c, 0x80002000u); }
+        pose30 = F(S + 0xC8);
+        CHECK(fabsf(pose60 - pose30) < 1e-3f);
+    }
     /* canal 1: sin mando */
     c.gpr[3] = 1; c.gpr[4] = S; c.gpr[6] = RES;
     dolrecomp_host_hook(&c, 0x80002000u);

@@ -26,7 +26,10 @@ int gx_gles_precache(void (*progress)(int done, int total));
 
 typedef struct PnGpuStats {
     unsigned draws, batches, programs_compiled, texture_uploads, efb_copies, frames;
-    size_t texture_bytes;
+    size_t texture_bytes;  /* total en la GPU: texturas normales + copias del EFB */
+    size_t efb_copy_bytes; /* de ese total, las copias del EFB */
+    unsigned efb_copies_dropped;     /* copias expulsadas por presupuesto (solo vivían en GPU) */
+    unsigned efb_copies_overwritten; /* copias descartadas porque la CPU escribió encima */
 } PnGpuStats;
 extern PnGpuStats pn_gpu_stats;
 

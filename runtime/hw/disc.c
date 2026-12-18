@@ -22,6 +22,7 @@ typedef struct Span {
     uint64_t offset;
     uint32_t size;
     char* path;
+    int warned; /* ya se avisó de que falta o está corto */
 } Span;
 
 static FILE* iso;
@@ -147,6 +148,7 @@ int disc_read(uint64_t off, void* dst, uint32_t size) {
         return fread(dst, 1, size, iso) == size ? 0 : -1;
     }
     uint8_t* out = dst;
+    int failed = 0;
     while (size) {
         /* el último tramo que empieza antes de off */
         unsigned lo = 0, hi = nspans;
@@ -165,14 +167,25 @@ int disc_read(uint64_t off, void* dst, uint32_t size) {
         FILE* f = fopen(s->path, "rb");
         size_t got = 0;
         if (f) {
-            fseeko(f, (off_t)(off - s->offset), SEEK_SET);
-            got = fread(out, 1, take, f);
+            if (fseeko(f, (off_t)(off - s->offset), SEEK_SET) == 0) got = fread(out, 1, take, f);
             fclose(f);
         }
-        if (got < take) memset(out + got, 0, take - got);
+        if (got < take) {
+            /* el FST dice que el archivo tiene más bytes: la extracción está
+             * incompleta o dañada. Antes se rellenaba con ceros y se daba por
+             * buena; ahora se avisa (una vez por archivo) y la lectura falla,
+             * así el juego muestra su error de disco en vez de datos basura. */
+            if (!s->warned) {
+                fprintf(stderr, "disco: %s %s (faltan bytes en +0x%llX, el FST espera %u)\n", s->path,
+                        f ? "está corto" : "no existe", (unsigned long long)(off - s->offset + got), s->size);
+                s->warned = 1;
+            }
+            memset(out + got, 0, take - got);
+            failed = 1;
+        }
         out += take; off += take; size -= take;
     }
-    return 0;
+    return failed ? -1 : 0;
 }
 
 const char* disc_game_id(void) { return game_id; }

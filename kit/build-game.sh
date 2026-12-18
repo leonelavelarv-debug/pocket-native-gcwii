@@ -5,7 +5,11 @@
 #
 # Uso (en WSL/Linux, en la raíz del repo):
 #   kit/build-game.sh <juego.iso | carpeta extraída> [--wii] [--scale 0.75] [--name "Nombre"]
-#                     [--dolphin-map archivo.map] [-j N]
+#                     [--dolphin-map archivo.map] [-j N] [--solo-runtime]
+#
+# --solo-runtime: no vuelve a buscar ganchos ni a generar C; reutiliza work/<ID>
+#   y solo recompila el runtime y enlaza (para actualizar Pocket Native sin
+#   rehacer el juego: el C generado no cambia, ninja no lo vuelve a compilar).
 #
 # GameCube: DOL -> DolRecomp -> Docker ARM64 -> PortMaster.
 # Wii, además:
@@ -20,7 +24,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 src="${1:?falta el juego (ISO de GameCube o carpeta extraída)}"; shift
-wii=0; scale=1.0; name=""; jobs="$(nproc)"; dmap=""
+wii=0; scale=1.0; name=""; jobs="$(nproc)"; dmap=""; runtime_only=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --wii) wii=1 ;;
@@ -28,6 +32,7 @@ while [ $# -gt 0 ]; do
         --name) name="$2"; shift ;;
         --dolphin-map) dmap="$(realpath "$2")"; shift ;;
         -j) jobs="$2"; shift ;;
+        --solo-runtime) runtime_only=1 ;;
         *) echo "opción desconocida: $1"; exit 1 ;;
     esac
     shift
@@ -35,6 +40,41 @@ done
 dolrecomp="$here/third_party/DolRecomp/build/dolrecomp"
 [ -x "$dolrecomp" ] || "$here/kit/fetch-deps.sh"
 py="python3 -I $here/kit/pnwii.py"
+
+# huella de contenido: decide si hay que regenerar algo. Antes se usaba la
+# fecha de los archivos, y como sigscan reescribe hooks.txt en cada pasada,
+# el DOL se recompilaba siempre; y los RELs nunca, aunque cambiara el disco.
+fp() {
+    for x in "$@"; do
+        if [ -d "$x" ]; then (cd "$x" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum)
+        elif [ -f "$x" ]; then sha256sum < "$x"
+        else printf '%s\n' "$x"; fi
+    done | sha256sum | cut -c1-64
+}
+# copia solo los archivos cuyo contenido cambió: los iguales conservan su
+# fecha y ninja no vuelve a compilar (bajo qemu son horas)
+sync_tree() {
+    local new="$1" old="$2"
+    mkdir -p "$old"
+    if command -v rsync >/dev/null; then
+        rsync -rc --delete "$new"/ "$old"/
+    else
+        (cd "$new" && find . -type f) | while read -r f; do
+            cmp -s "$new/$f" "$old/$f" || { mkdir -p "$(dirname "$old/$f")"; cp "$new/$f" "$old/$f"; }
+        done
+        (cd "$old" && find . -type f) | while read -r f; do [ -e "$new/$f" ] || rm -f "$old/$f"; done
+    fi
+    rm -rf "$new"
+}
+# el encabezado generado tiene que llevar la CPU pedida (Broadway en Wii)
+check_cpu() {
+    local h; h="$(find "$1" -name generated.h | head -1)"
+    local want; want="DOLRECOMP_CPU_$(echo "$cpu" | tr a-z A-Z) 1"
+    if [ -n "$h" ] && ! grep -q "$want" "$h"; then
+        echo "error: $h no dice $want"; exit 1
+    fi
+}
+kitfp="$(fp "$dolrecomp" "$here/patches/dolrecomp" "$here/kit/pnwii.py" "$here/kit/build-game.sh")"
 
 work="$here/work"
 mkdir -p "$work"
@@ -51,7 +91,8 @@ else
     disc="$src"
     [ -f "$disc/sys/boot.bin" ] || disc="$src/DATA"
     id="$(head -c 6 "$disc/sys/boot.bin")"
-    [ "$(xxd -s 0x18 -l 4 -p "$disc/sys/boot.bin")" = "5d1c9ea3" ] && wii=1
+    # número mágico de Wii en 0x18 (od viene con coreutils; xxd no siempre está)
+    [ "$(od -An -tx1 -j24 -N4 "$disc/sys/boot.bin" | tr -d ' \n')" = "5d1c9ea3" ] && wii=1
 fi
 name="${name:-$id}"
 [ -f "$here/titles/$id/name.txt" ] && [ "$name" = "$id" ] && name="$(cat "$here/titles/$id/name.txt")"
@@ -61,31 +102,55 @@ mkdir -p "$gen"
 
 # ---- 2. Wii: funciones del SDK que hace el runtime ----
 hooks_txt=""
-if [ $wii = 1 ]; then
+if [ $runtime_only = 1 ]; then
+    [ -d "$gen/dol" ] || { echo "error: --solo-runtime necesita una compilación previa en $gen"; exit 1; }
+    echo ">> solo runtime: se reutiliza el C generado en $gen"
+elif [ $wii = 1 ]; then
     db="$here/third_party/totaldb.dsy"
+    [ -f "$db" ] || { echo "error: falta $db (firmas de Dolphin): corre kit/fetch-deps.sh"; exit 1; }
     us=""
     for f in "$here"/titles/"$id"/*_symbols.txt; do [ -f "$f" ] && us="$f"; done
     args=(sigscan "$disc/sys/main.dol" "$db" --conf "$gen/hooks.conf" --hooks "$gen/hooks.txt")
     [ -n "$us" ] && args+=(--us-symbols "$us")
     [ -n "$dmap" ] && args+=(--dolphin-map "$dmap")
     echo ">> buscando funciones del SDK en el DOL"
-    $py "${args[@]}" || echo "   (seguimos: lo que falte no tendrá gancho; mira el aviso de arriba)"
+    $py "${args[@]}" || echo "   (sigscan avisó de funciones sin encontrar; mira arriba)"
     hooks_txt="$gen/hooks.txt"
+    # sin OSLink no carga ningún REL y sin KPADRead no hay mando: no tiene
+    # sentido pasar horas compilando. PN_ALLOW_MISSING_HOOKS=1 lo permite igual.
+    missing=""
+    grep -qE '^OSLink(Fixed)? ' "$gen/hooks.conf" 2>/dev/null || missing="$missing OSLink"
+    grep -qE '^KPADRead(Ex)? ' "$gen/hooks.conf" 2>/dev/null || missing="$missing KPADRead"
+    if [ -n "$missing" ] && [ "${PN_ALLOW_MISSING_HOOKS:-0}" != 1 ]; then
+        echo "error: faltan ganchos imprescindibles:$missing"
+        echo "       (PN_ALLOW_MISSING_HOOKS=1 para seguir de todos modos)"
+        exit 1
+    fi
 fi
+# CPU explícita: si DolRecomp no tiene la base de títulos, cae a Gekko aunque sea Wii
+cpu=$([ $wii = 1 ] && echo broadway || echo gekko)
 
 # ---- 3. recompilar el DOL ----
-if [ ! -f "$gen/dol.stamp" ] || [ "$disc/sys/main.dol" -nt "$gen/dol.stamp" ] || { [ -n "$hooks_txt" ] && [ "$hooks_txt" -nt "$gen/dol.stamp" ]; }; then
-    rm -rf "$gen/dol"
-    args=(-j"$jobs")
+[ $runtime_only = 1 ] || dolfp="$(fp "$disc/sys/main.dol" ${hooks_txt:+"$hooks_txt"} "cpu=$cpu" "kit=$kitfp" \
+           "$here/titles/$id/patches.toml")"
+if [ $runtime_only = 1 ]; then
+    :
+elif [ "$(cat "$gen/dol.stamp" 2>/dev/null)" != "$dolfp" ] || [ ! -d "$gen/dol" ]; then
+    rm -rf "$gen/dol.new"
+    args=(-j"$jobs" --cpu "$cpu")
     [ $wii = 1 ] || args+=(--gamecube)
     [ -f "$here/titles/$id/patches.toml" ] && args+=(--config "$here/titles/$id/patches.toml")
     echo ">> DolRecomp: main.dol"
     if [ $wii = 1 ]; then
-        DOLRECOMP_HOST_HOOKS="$hooks_txt" DOLRECOMP_DISPATCH_LOOKUP=indexed "$dolrecomp" "${args[@]}" "$disc/sys/main.dol" "$id" "$gen/dol"
+        DOLRECOMP_HOST_HOOKS="$hooks_txt" DOLRECOMP_DISPATCH_LOOKUP=indexed "$dolrecomp" "${args[@]}" "$disc/sys/main.dol" "$id" "$gen/dol.new"
     else
-        DOLRECOMP_DISPATCH_LOOKUP=indexed "$dolrecomp" "${args[@]}" "$disc/sys/main.dol" "$gen/dol"
+        DOLRECOMP_DISPATCH_LOOKUP=indexed "$dolrecomp" "${args[@]}" "$disc/sys/main.dol" "$gen/dol.new"
     fi
-    touch "$gen/dol.stamp"
+    check_cpu "$gen/dol.new"
+    sync_tree "$gen/dol.new" "$gen/dol"
+    echo "$dolfp" > "$gen/dol.stamp"
+else
+    echo ">> main.dol sin cambios (misma huella): no se recompila"
 fi
 # la carpeta con chunks/ y el encabezado que incluyen
 dolgen="$(dirname "$(find "$gen/dol" -type d -name chunks | head -1)")"
@@ -96,8 +161,11 @@ relargs=""
 rels_src=""
 for c in "$disc/files/rels.arc" "$disc/files/RELS.arc"; do [ -f "$c" ] && rels_src="$c"; done
 if [ -n "$rels_src" ] || [ -d "$disc/files/rels" ]; then
-    if [ ! -f "$gen/rels.stamp" ]; then
-        rm -rf "$gen/rels_raw" "$gen/rels_out" "$gen/relglue"
+    [ $runtime_only = 1 ] || relfp="$(fp "${rels_src:-$disc/files/rels}" "$disc/sys/main.dol" "cpu=$cpu" "kit=$kitfp")"
+    if [ $runtime_only = 1 ]; then
+        [ -f "$gen/rels.bin" ] || { echo "error: falta $gen/rels.bin; compila sin --solo-runtime"; exit 1; }
+    elif [ "$(cat "$gen/rels.stamp" 2>/dev/null)" != "$relfp" ] || [ ! -f "$gen/rels.bin" ]; then
+        rm -rf "$gen/rels_raw" "$gen/rels_out.new" "$gen/relglue.new"
         if [ -n "$rels_src" ]; then
             echo ">> extrayendo $(basename "$rels_src")"
             $py u8 "$rels_src" "$gen/rels_raw"
@@ -108,11 +176,16 @@ if [ -n "$rels_src" ] || [ -d "$disc/files/rels" ]; then
         # todos los RELs a menos de 32 MiB del código del DOL (alcance de un bl)
         relbase="$($py relbase "$disc/sys/main.dol" "$reldir" --align 0x100)"
         echo ">> DolRecomp: $(find "$reldir" -name '*.rel' | wc -l) RELs en dirección fija desde $relbase"
-        DOLRECOMP_REL_ALIGN=0x100 DOLRECOMP_DISPATCH_LOOKUP=indexed "$dolrecomp" -j"$jobs" --rel-base "$relbase" \
-            $([ $wii = 1 ] || echo --gamecube) "$reldir" $([ $wii = 1 ] && echo "$id") "$gen/rels_out" | tee "$gen/rels.log"
+        DOLRECOMP_REL_ALIGN=0x100 DOLRECOMP_DISPATCH_LOOKUP=indexed "$dolrecomp" -j"$jobs" --cpu "$cpu" --rel-base "$relbase" \
+            $([ $wii = 1 ] || echo --gamecube) "$reldir" $([ $wii = 1 ] && echo "$id") "$gen/rels_out.new" | tee "$gen/rels.log"
+        check_cpu "$gen/rels_out.new"
         $py relpack "$gen/rels.log" "$gen/rels.bin"
-        $py relglue "$(dirname "$(find "$gen/rels_out" -type d -name chunks | head -1)")/.." "$gen/relglue"
-        touch "$gen/rels.stamp"
+        $py relglue "$(dirname "$(find "$gen/rels_out.new" -type d -name chunks | head -1)")/.." "$gen/relglue.new"
+        sync_tree "$gen/rels_out.new" "$gen/rels_out"
+        sync_tree "$gen/relglue.new" "$gen/relglue"
+        echo "$relfp" > "$gen/rels.stamp"
+    else
+        echo ">> RELs sin cambios (misma huella): no se recompilan"
     fi
     reldirs="$(dirname "$(dirname "$(find "$gen/rels_out" -type d -name chunks | head -1)")")"
     relargs="-DPN_REL_DIR=/gen/${reldirs#$gen/} -DPN_REL_GLUE=/gen/relglue"

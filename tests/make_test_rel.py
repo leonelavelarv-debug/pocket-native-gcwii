@@ -48,7 +48,9 @@ def rel(module_id, code, data, bss_size, imports, epilog=None):
     return h + body + code + data + imp_blob + rel_blob
 
 
-def main(out):
+def main(out, pad=0):
+    """pad: bytes de relleno en los datos del módulo 2, para forzar que el kit
+    elija la ventana baja (debajo de 0x80000000) con una base no alineada a página."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     code1 = struct.pack(">9I", 0x7C0802A6, 0x90010004, 0x3C600000, 0x38630000,
@@ -59,7 +61,7 @@ def main(out):
         2: [(R_REL24, 1, 16, 1, 0)],
         0: [(R_ADDR32, 2, 4, 0, 0x80003100), (R_REL24, 1, 32, 0, 0x80003100)],
     }, epilog=28)
-    m2 = rel(2, struct.pack(">II", 0x38600007, 0x4E800020), struct.pack(">I", 0x11223344), 0x10, {})
+    m2 = rel(2, struct.pack(">II", 0x38600007, 0x4E800020), struct.pack(">I", 0x11223344) + b"\0" * pad, 0x10, {})
     (out / "a_first.rel").write_bytes(m1)
     (out / "b_second.rel").write_bytes(m2)
     # un DOL de 4 MiB de código (0x80003100-0x80403100) para elegir la base
@@ -73,4 +75,4 @@ def main(out):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "/tmp/pn_rels")
+    main(sys.argv[1] if len(sys.argv) > 1 else "/tmp/pn_rels", int(sys.argv[2], 0) if len(sys.argv) > 2 else 0)

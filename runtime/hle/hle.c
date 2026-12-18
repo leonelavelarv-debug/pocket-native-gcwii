@@ -25,8 +25,10 @@
  */
 #include "hle.h"
 #include "../cpu/pn_mem.h"
+#include "../cpu/pn_gp.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,32 +48,49 @@ static uint32_t rel_count;
 
 static uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
 
+static void free_rels(RelImage* r, uint32_t n) {
+    if (!r) return;
+    for (uint32_t i = 0; i < n; i++) free(r[i].data);
+    free(r);
+}
+
+/* La tabla solo se publica si la carga entera fue válida: un rels.bin a
+ * medias no debe dejar módulos con dirección pero sin memoria. */
 int hle_load_rels(const char* path) {
     FILE* f = fopen(path, "rb");
-    if (!f) return -1;
+    if (!f) return HLE_RELS_MISSING;
     uint8_t h[8];
-    if (fread(h, 1, 8, f) != 8 || memcmp(h, "PNRL", 4) != 0) { fclose(f); return -1; }
-    rel_count = be32(h + 4);
-    rels = calloc(rel_count, sizeof *rels);
+    if (fread(h, 1, 8, f) != 8 || memcmp(h, "PNRL", 4) != 0) { fclose(f); return HLE_RELS_BAD; }
+    uint32_t n = be32(h + 4);
+    if (!n || n > 4096) { fclose(f); return HLE_RELS_BAD; }
+    RelImage* t = calloc(n, sizeof *t);
+    if (!t) { fclose(f); return HLE_RELS_BAD; }
     uint32_t lo = 0xFFFFFFFFu, hi = 0;
-    for (uint32_t i = 0; i < rel_count; i++) {
+    for (uint32_t i = 0; i < n; i++) {
         uint8_t e[28];
-        if (fread(e, 1, 28, f) != 28) { fclose(f); return -1; }
-        rels[i].id = be32(e); rels[i].base = be32(e + 4); rels[i].fix_size = be32(e + 8);
-        rels[i].bss_size = be32(e + 12); rels[i].bss_align = be32(e + 16); rels[i].size = be32(e + 20);
-        uint32_t end = rels[i].base + rels[i].fix_size + rels[i].bss_size + rels[i].bss_align + 32;
-        if (rels[i].base < lo) lo = rels[i].base;
-        if (end > hi) hi = end;
+        if (fread(e, 1, 28, f) != 28) { fclose(f); free_rels(t, n); return HLE_RELS_BAD; }
+        t[i].id = be32(e); t[i].base = be32(e + 4); t[i].fix_size = be32(e + 8);
+        t[i].bss_size = be32(e + 12); t[i].bss_align = be32(e + 16); t[i].size = be32(e + 20);
+        uint64_t end = (uint64_t)t[i].base + t[i].fix_size + t[i].bss_size + t[i].bss_align + 32;
+        if (end > 0xFFFFFFFFull) { fclose(f); free_rels(t, n); return HLE_RELS_BAD; }
+        if (t[i].base < lo) lo = t[i].base;
+        if (end > hi) hi = (uint32_t)end;
     }
-    for (uint32_t i = 0; i < rel_count; i++) {
-        rels[i].data = malloc(rels[i].size ? rels[i].size : 1);
-        if (!rels[i].data || fread(rels[i].data, 1, rels[i].size, f) != rels[i].size) { fclose(f); return -1; }
+    for (uint32_t i = 0; i < n; i++) {
+        t[i].data = malloc(t[i].size ? t[i].size : 1);
+        if (!t[i].data || fread(t[i].data, 1, t[i].size, f) != t[i].size) { fclose(f); free_rels(t, n); return HLE_RELS_BAD; }
     }
     fclose(f);
-    if (rel_count && pn_mem_map_extra(lo, hi - lo)) {
-        fprintf(stderr, "hle: no se pudo mapear la zona de RELs %08X-%08X\n", lo, hi);
-        return -1;
+    int m = pn_mem_map_extra(lo, hi - lo);
+    if (m) {
+        static const char* why[] = {"", "argumento", "fuera de la reserva", "solapa MEM1/MEM2/L2C", "mmap"};
+        fprintf(stderr, "hle: no se pudo mapear la zona de RELs %08X-%08X (%s)\n", lo, hi, why[-m < 5 ? -m : 0]);
+        free_rels(t, n);
+        return HLE_RELS_NOMAP;
     }
+    free_rels(rels, rel_count);
+    rels = t;
+    rel_count = n;
     fprintf(stderr, "hle: %u RELs en dirección fija %08X-%08X\n", rel_count, lo, hi);
     return (int)rel_count;
 }
@@ -137,9 +156,27 @@ static int hle_os_unlink(CPUState* c) {
 }
 
 /* ============================================================ mando de Wii */
-static volatile PnWiiInput input;
+/* La entrada la escribe el hilo principal y la lee el del CPU: seqlock para
+ * que una lectura nunca mezcle la mitad de un sondeo con la del siguiente. */
+static PnWiiInput input;
+static _Atomic unsigned input_seq;
 static PnMplsTuning tune = {0.9f, 0.7f, 0.45f, 9.55f, {0, 1, 2}, {1.f, 1.f, 1.f}};
-void hle_set_wii_input(const PnWiiInput* in) { memcpy((void*)&input, in, sizeof *in); }
+void hle_set_wii_input(const PnWiiInput* in) {
+    unsigned s0 = atomic_load_explicit(&input_seq, memory_order_relaxed);
+    atomic_store_explicit(&input_seq, s0 + 1, memory_order_relaxed); /* impar: escribiendo */
+    atomic_thread_fence(memory_order_release);
+    memcpy(&input, in, sizeof *in);
+    atomic_store_explicit(&input_seq, s0 + 2, memory_order_release);
+}
+static void read_input(PnWiiInput* out) {
+    for (;;) {
+        unsigned s0 = atomic_load_explicit(&input_seq, memory_order_acquire);
+        if (s0 & 1) continue;
+        memcpy(out, &input, sizeof *out);
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&input_seq, memory_order_relaxed) == s0) return;
+    }
+}
 void hle_set_mpls_tuning(const PnMplsTuning* t) { tune = *t; }
 
 static struct {
@@ -147,28 +184,51 @@ static struct {
     float px, py;
     uint32_t prev_buttons;
     float prev_acc[3];
+    float rates[3]; /* última velocidad angular (para lecturas repetidas) */
+    float push[2];  /* último empujón del tajo */
+    uint64_t last_tb;
 } st;
 
-void hle_fill_kpad(uint32_t a) {
+/* Reloj del Wii: timebase a 243 MHz / 4. La pose avanza con el tiempo
+ * emulado, no por lectura: si el juego llama a KPADRead dos veces en el
+ * mismo cuadro, la espada no va al doble de rápido. Los ajustes del perfil
+ * (follow, rot_scale) siguen expresados por cuadro de 60 Hz. */
+#define WII_TB_HZ 60750000.0
+static void fill_kpad(uint32_t a, uint64_t tb) {
     PnWiiInput in;
-    memcpy(&in, (const void*)&input, sizeof in);
+    read_input(&in);
     memset(pn_host(a), 0, 0xF0);
 
     uint32_t hold = in.buttons, trig = hold & ~st.prev_buttons, rel = st.prev_buttons & ~hold;
     st.prev_buttons = hold;
     W32(a + 0x00, hold); W32(a + 0x04, trig); W32(a + 0x08, rel);
 
+    /* cuántos cuadros de 60 Hz pasaron desde la lectura anterior */
+    float frames = 1.f;
+    if (tb) {
+        frames = st.last_tb && tb >= st.last_tb ? (float)((double)(tb - st.last_tb) * 60.0 / WII_TB_HZ) : 1.f;
+        if (frames > 6.f) frames = 6.f; /* pausa larga: no dar un latigazo */
+        st.last_tb = tb;
+    }
+    int advance = frames >= 0.03f; /* lecturas a menos de ~0.5 ms: misma muestra */
+
     /* pose de la espada: sigue al stick derecho (salvo en modo puntero) */
     float ty = in.pointer_mode ? 0.f : -in.rx * tune.max_yaw;
     float tp = in.pointer_mode ? 0.f : in.ry * tune.max_pitch;
-    float dyaw = (ty - st.yaw) * tune.follow, dpitch = (tp - st.pitch) * tune.follow;
-    float droll = in.shake_remote ? 0.6f : -st.roll * 0.5f;
-    st.yaw += dyaw; st.pitch += dpitch; st.roll += droll;
+    if (advance) {
+        float alpha = 1.f - powf(1.f - tune.follow, frames);
+        float dyaw = (ty - st.yaw) * alpha, dpitch = (tp - st.pitch) * alpha;
+        float droll = in.shake_remote ? 0.6f * frames : -st.roll * (1.f - powf(0.5f, frames));
+        st.yaw += dyaw; st.pitch += dpitch; st.roll += droll;
+        /* por cuadro de 60 Hz, como antes: rot_scale convierte rad/cuadro en vueltas/s */
+        st.rates[0] = dpitch / frames; st.rates[1] = dyaw / frames; st.rates[2] = droll / frames;
+        st.push[0] = dyaw / frames; st.push[1] = dpitch / frames;
+    }
     float cy = cosf(st.yaw), sy = sinf(st.yaw), cp = cosf(st.pitch), sp = sinf(st.pitch);
 
     /* aceleración: gravedad en ejes del Wiimote + empujón del tajo */
     float acc[3] = {0.f, -cp, sp};
-    acc[0] += dyaw * 6.f; acc[2] -= dpitch * 6.f;
+    acc[0] += st.push[0] * 6.f; acc[2] -= st.push[1] * 6.f;
     if (in.shake_remote) acc[1] += 2.5f;
     WF(a + 0x0C, acc[0]); WF(a + 0x10, acc[1]); WF(a + 0x14, acc[2]);
     float av = sqrtf(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]);
@@ -178,7 +238,8 @@ void hle_fill_kpad(uint32_t a) {
     WF(a + 0x18, av); WF(a + 0x1C, ds);
 
     /* puntero (menús, apuntar objetos) */
-    float nx = in.pointer_mode ? in.rx : st.px * 0.8f, ny = in.pointer_mode ? -in.ry : st.py * 0.8f;
+    float decay = advance ? powf(0.8f, frames) : 1.f;
+    float nx = in.pointer_mode ? in.rx : st.px * decay, ny = in.pointer_mode ? -in.ry : st.py * decay;
     WF(a + 0x20, nx); WF(a + 0x24, ny);
     WF(a + 0x28, nx - st.px); WF(a + 0x2C, ny - st.py);
     WF(a + 0x30, sqrtf((nx - st.px) * (nx - st.px) + (ny - st.py) * (ny - st.py)));
@@ -198,12 +259,14 @@ void hle_fill_kpad(uint32_t a) {
     WF(a + 0x74, 1.f + sh); WF(a + 0x78, sh);
 
     /* MotionPlus: velocidad angular (vueltas/s) y base de orientación */
-    float rates[3] = {dpitch, dyaw, droll};
-    for (int k = 0; k < 3; k++) WF(a + 0xB0 + 4u * (uint32_t)k, rates[tune.axis[k] % 3] * tune.rot_scale * tune.sign[k]);
+    for (int k = 0; k < 3; k++) WF(a + 0xB0 + 4u * (uint32_t)k, st.rates[tune.axis[k] % 3] * tune.rot_scale * tune.sign[k]);
     WF(a + 0xC8, cy);      WF(a + 0xCC, 0.f);  WF(a + 0xD0, -sy);
     WF(a + 0xD4, sy * sp); WF(a + 0xD8, cp);   WF(a + 0xDC, cy * sp);
     WF(a + 0xE0, sy * cp); WF(a + 0xE4, -sp);  WF(a + 0xE8, cy * cp);
 }
+
+/* API de pruebas: una lectura por cuadro nominal de 60 Hz */
+void hle_fill_kpad(uint32_t a) { fill_kpad(a, 0); }
 
 /* KPADReadEx(chan, status, count, *result) / KPADRead(chan, status, count) */
 static int hle_kpad_read(CPUState* c, int ex) {
@@ -214,9 +277,15 @@ static int hle_kpad_read(CPUState* c, int ex) {
         c->gpr[3] = 0;
         return 1;
     }
-    hle_fill_kpad(status);
+    int32_t count = (int32_t)c->gpr[5];
+    if (count <= 0) { /* pidió 0 muestras: no se escribe nada */
+        if (result) W32(result, 0);
+        c->gpr[3] = 0;
+        return 1;
+    }
+    fill_kpad(status, c->timebase ? c->timebase : 1);
     if (result) W32(result, 0);
-    c->gpr[3] = 1;
+    c->gpr[3] = 1; /* una muestra por lectura, nunca más de las pedidas */
     return 1;
 }
 

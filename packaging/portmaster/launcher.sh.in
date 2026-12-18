@@ -18,10 +18,20 @@ GAMEDIR="/$directory/ports/pocketnative-gcw"
 cd "$GAMEDIR"
 export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
 
-if [ ! -e "games/@ID@/sys/boot.bin" ] && [ ! -e "games/@ID@/DATA/sys/boot.bin" ] && ! ls games/@ID@/*.iso games/@ID@/*.gcm >/dev/null 2>&1; then
+# el disco: carpeta extraída (sys/ o DATA/sys/) o una sola imagen .iso/.gcm (sin
+# importar mayúsculas). Con una matriz y nullglob, un patrón sin resultados no
+# cuenta como archivo ni rompe la comprobación.
+shopt -s nullglob nocaseglob
+images=(games/@ID@/*.iso games/@ID@/*.gcm)
+shopt -u nullglob nocaseglob
+if [ ! -e "games/@ID@/sys/boot.bin" ] && [ ! -e "games/@ID@/DATA/sys/boot.bin" ] && [ ${#images[@]} -eq 0 ]; then
   pm_message "Falta el disco: copia tu ISO de GameCube o la carpeta extraída a ports/pocketnative-gcw/games/@ID@/"
   sleep 6
   exit 1
+fi
+if [ ${#images[@]} -gt 1 ]; then
+  pm_message "Hay ${#images[@]} imágenes en games/@ID@/: se usará ${images[0]##*/}"
+  sleep 3
 fi
 
 # gptokeyb solo para la tecla de salida de PortMaster; el juego lee el mando directo
