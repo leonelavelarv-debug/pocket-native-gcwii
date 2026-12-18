@@ -21,6 +21,10 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.8: el runtime se compila con `-fno-reorder-functions -fno-reorder-blocks-and-partition`.
+  Con Skyward Sword el código generado pasa de 128 MiB y queda entre `main()` (en `.text.startup`)
+  y las funciones static de main.c (en `.text`); GNU ld no pone puentes para esas llamadas y el
+  enlace fallaba con `R_AARCH64_CALL26`. El código generado no cambia ni se recompila
 - [x] 0.2.7: el kit pasa a CMake la lista exacta de fuentes generadas (`sources.txt`) y CMake
   se detiene si falta código del DOL o de los RELs. Un `file(GLOB)` sobre C: dentro de Docker
   Desktop volvió vacío y la compilación solo falló al enlazar. Incluye las correcciones de la

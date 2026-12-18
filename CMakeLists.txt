@@ -37,6 +37,15 @@ if(PN_TARGET STREQUAL "h700")
 endif()
 add_compile_options(-Wall ${PN_FLAGS})
 
+# El código del juego pasa de 128 MiB y en el enlace queda ENTRE las secciones
+# .text.startup/.text.unlikely y el .text del runtime. Un "bl" de AArch64 sólo
+# llega a +-128 MiB y GNU ld no pone puentes (veneers) para las llamadas a
+# funciones static, así que main() no alcanzaba sus propias funciones
+# ("relocation truncated to fit: R_AARCH64_CALL26 against `.text'").
+# Con esto cada función del runtime se queda en .text junto a las demás de su
+# archivo. Sólo para el runtime: el código generado no cambia (no se recompila).
+set(PN_RUNTIME_NOSPLIT -fno-reorder-functions -fno-reorder-blocks-and-partition)
+
 # ---- núcleo (sin SDL ni GL) --------------------------------------------------
 add_library(pn_core STATIC
   runtime/cpu/pn_mem.c
@@ -52,6 +61,7 @@ add_library(pn_core STATIC
   runtime/hle/hle.c
   runtime/hle/rel_find.c
   ${PN_DOLRECOMP_DIR}/src/cpu/cpu.c)
+target_compile_options(pn_core PRIVATE ${PN_RUNTIME_NOSPLIT})
 target_include_directories(pn_core PUBLIC runtime runtime/cpu runtime/gx runtime/hw runtime/hle runtime/wii ${PN_DOLRECOMP_DIR}/src)
 find_package(Threads REQUIRED)
 target_link_libraries(pn_core PUBLIC m)
@@ -68,6 +78,7 @@ endif()
 # hw.c define pn_mmio_* y los eventos: va aparte para que las pruebas puedan
 # usar sus propios registros falsos
 add_library(pn_hw STATIC runtime/hw/hw.c runtime/wii/ios.c)
+target_compile_options(pn_hw PRIVATE ${PN_RUNTIME_NOSPLIT})
 target_link_libraries(pn_hw PUBLIC pn_core)
 
 # ---- el juego ----------------------------------------------------------------------
@@ -149,6 +160,7 @@ if(PN_GAME_DIR)
 
   add_executable(pocket-native-gcw runtime/frontend/main.c runtime/gx/gx_gles.c $<TARGET_OBJECTS:pn_game>)
   target_include_directories(pocket-native-gcw PRIVATE runtime ${SDL2_INCLUDE_DIRS})
+  target_compile_options(pocket-native-gcw PRIVATE ${PN_RUNTIME_NOSPLIT})
   target_link_libraries(pocket-native-gcw PRIVATE pn_hw ${SDL2_LIBRARIES} ${GLESV2} pthread)
 endif()
 
