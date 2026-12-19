@@ -199,6 +199,10 @@ unsigned ios_build_sysconf(uint8_t* out, int language) {
         {"BT.DINF", 1, 0, 0x461}, {"BT.CDIF", 1, 0, 0x205},
         {"DEV.BTM", 3, 0, 0}, {"DEV.VIM", 3, 0, 0}, {"DEV.CTC", 3, 0, 0}, {"DEV.DSM", 3, 0, 0},
         {"NET.CTPC", 5, 0, 0}, {"NET.WCFG", 5, 1, 0},
+        /* "¿ya se vio el vídeo de Wii MotionPlus?": sin esto Skyward Sword
+         * (Mpls::tryLaunchMovie) hace OSExecl("/sys/mpls_movie/player.dol"),
+         * que no existe aquí, y la consola acaba reiniciándose */
+        {"MPLS.MOVIE", 7, 1, 0},
     };
     const unsigned n = sizeof items / sizeof items[0];
     memset(out, 0, 0x4000);
@@ -241,6 +245,21 @@ static void make_default_nand(void) {
     static uint8_t sc[0x4000];
     ios_build_sysconf(sc, lang);
     write_if_missing("/shared2/sys/SYSCONF", sc, sizeof sc);
+    /* Un SYSCONF de una versión anterior (sin MPLS.MOVIE) se rehace: lo
+     * escribe el runtime, no la consola, y el juego no lo modifica. */
+    char host[1200];
+    if (!nand_path("/shared2/sys/SYSCONF", host, sizeof host)) {
+        FILE* f = fopen(host, "rb");
+        if (f) {
+            static uint8_t old[0x4000];
+            size_t n = fread(old, 1, sizeof old, f);
+            fclose(f);
+            if (n == sizeof old && !memmem(old, n, "MPLS.MOVIE", 10)) {
+                f = fopen(host, "wb");
+                if (f) { fwrite(sc, 1, sizeof sc, f); fclose(f); }
+            }
+        }
+    }
     /* setting.txt: texto cifrado con un XOR rotatorio (clave 0x73B5DBFA) */
     const char* pal = "AREA=EUR\r\nMODEL=RVL-001(EUR)\r\nDVD=0\r\nMPCH=0x7FFE\r\nCODE=LEH\r\nSERNO=000000000\r\nVIDEO=PAL\r\nGAME=EU\r\n";
     const char* usa = "AREA=USA\r\nMODEL=RVL-001(USA)\r\nDVD=0\r\nMPCH=0x7FFE\r\nCODE=LU\r\nSERNO=000000000\r\nVIDEO=NTSC\r\nGAME=US\r\n";

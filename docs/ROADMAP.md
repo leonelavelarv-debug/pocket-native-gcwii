@@ -21,6 +21,10 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.18: SYSCONF con MPLS.MOVIE = 1 (bool). La pila mostró dPad::create -> Mpls::tryLaunchMovie
+  -> OSExecl("/sys/mpls_movie/player.dol") -> __OSReturnToMenuForError -> __OSHotReset: sin esa
+  entrada el juego cree que nunca se vio el vídeo de MotionPlus y lo lanza. Los SYSCONF de
+  versiones anteriores se rehacen. Prueba en ios
 - [x] 0.2.17: diagnóstico del reinicio de SOUP01 (bucle en __OSHotReset, 803AEB90): las 160 primeras
   peticiones al IOS van al log (open/ioctl/ioctlv y su resultado) y, si el CPU se queda quieto
   sin cuadros, la cadena de llamadas de la pila. OpenPartition devuelve el TMD de DATA/tmd.bin

@@ -1,5 +1,6 @@
 /* IOS HLE: IPC con acuse y respuesta, /dev/di, NAND por /dev/fs, /dev/es,
  * SYSCONF. Pocket Native GC/Wii — GPL-3.0-or-later. */
+#define _GNU_SOURCE
 #include "ios.h"
 #include "hw.h"
 #include "pn_cpu.h"
@@ -298,6 +299,22 @@ int main(void) {
         CHECK(memcmp(b, "SCv0", 4) == 0 && memcmp(b + 0x3FFC, "SCed", 4) == 0);
         unsigned first = (b[6] << 8) | b[7];
         CHECK(b[first] == ((3 << 5) | 6) && memcmp(b + first + 1, "IPL.LNG", 7) == 0 && b[first + 8] == 4);
+        /* MPLS.MOVIE = 1 (bool): si no, Skyward Sword lanza el vídeo de MotionPlus */
+        const uint8_t* m = memmem(b, sizeof b, "MPLS.MOVIE", 10);
+        CHECK(m && m[-1] == ((7 << 5) | 9) && m[10] == 1);
+    }
+    /* un SYSCONF viejo, sin MPLS.MOVIE, se rehace al arrancar */
+    sc = fopen("/tmp/pn_nand/shared2/sys/SYSCONF", "r+b");
+    if (sc) {
+        uint8_t b[0x4000] = {0};
+        memcpy(b, "SCv0", 4);
+        fwrite(b, 1, sizeof b, sc);
+        fclose(sc);
+        ios_init("/tmp/pn_nand", "SOUP01", 4);
+        sc = fopen("/tmp/pn_nand/shared2/sys/SYSCONF", "rb");
+        CHECK(sc && fread(b, 1, sizeof b, sc) == sizeof b);
+        if (sc) fclose(sc);
+        CHECK(memmem(b, sizeof b, "MPLS.MOVIE", 10) != NULL);
     }
 
     /* /dev/es: GetTitleID por ioctlv */
