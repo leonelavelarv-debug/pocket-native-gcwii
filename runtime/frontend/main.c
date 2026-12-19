@@ -283,6 +283,33 @@ static void heartbeat(void) {
             atomic_load_explicit(&vi_count, memory_order_relaxed), (unsigned long long)(fifo_bytes >> 10),
             pn_gpu_stats.frames, pn_gpu_stats.efb_copies);
     last_disp = d;
+    /* OSFatal del SDK: copia su mensaje al principio de la arena (0x81400000),
+     * dibuja en el XFB con la fuente de la IPL y termina en PPCHalt. Aquí no se
+     * ve (sin copias del EFB no hay cuadro), así que va al log: es la razón
+     * por la que el juego se rindió. Una vez, si el CPU está quieto en el
+     * mismo pc y no hubo ningún cuadro. */
+    static u32 last_pc, still;
+    static int reported;
+    u32 pc = *(volatile u32*)&cpu.pc;
+    still = pc == last_pc ? still + 1u : 0u;
+    last_pc = pc;
+    if (!reported && still >= 2u && !pn_gpu_stats.frames) {
+        reported = 1;
+        const u8* m = pn_host(0x81400000u);
+        char text[512];
+        unsigned n = 0, printable = 0;
+        while (n < sizeof text - 1 && m[n]) {
+            unsigned char ch = m[n];
+            if (ch >= 0x20 || ch == '\n' || ch == '\t') printable++;
+            text[n] = ch == '\n' ? ' ' : (char)ch;
+            n++;
+        }
+        text[n] = 0;
+        if (n >= 8 && printable == n)
+            fprintf(stderr, "el juego se detuvo con un mensaje (OSFatal): \"%s\"\n", text);
+        else
+            fprintf(stderr, "el juego está detenido en %08X sin cuadros (sin mensaje de OSFatal legible)\n", pc);
+    }
 }
 
 static void present(void) {

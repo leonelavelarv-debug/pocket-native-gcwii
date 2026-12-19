@@ -21,6 +21,9 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.15: si el CPU queda quieto sin ningún cuadro, el log copia el mensaje de OSFatal (el SDK lo
+  deja en 0x81400000 antes de PPCHalt). Con 0.2.14 SOUP01 pasó __OSInitAudioSystem y terminó en
+  PPCHalt desde Halt (OSFatal, 803A85D8): el juego mostró un error que no se veía
 - [x] 0.2.14: DMA de ARAM (0xCC005020-2A) con ARINT, y el correo 0x80544348 del código de arranque
   del DSP al quitar HALT. __OSInitAudioSystem esperaba ARINT para siempre (SOUP01 en 803A4958,
   __OSInitAudioSystem+0xC4). Prueba en hw_wii con la secuencia del SDK
