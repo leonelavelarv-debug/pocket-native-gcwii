@@ -117,6 +117,19 @@ int main(int argc, char** argv) {
     CHECK(run_at(&c, &g, 0x80003440u) == 0x700u);
     CHECK(c.exception == PPC_EXC_PROGRAM && c.srr0 == 0x80003440u && (c.srr1 & PPC_PROGRAM_ILLEGAL));
     c.exception = 0;
+    /* HID4 (1011), IBAT4U (560), DBAT7L (575): sólo existen en Broadway */
+    for (u32 i = 0; i < 3; i++) {
+        u32 at = 0x80003460u + 32u * i;
+        c.exception = 0;
+        u32 end = run_at(&c, &g, at);
+        if (wii) {
+            CHECK(end == SENTINEL && c.gpr[4] == 0x80100000u && !c.exception);
+        } else {
+            CHECK(end == 0x700u && c.srr0 == at && (c.srr1 & PPC_PROGRAM_ILLEGAL));
+        }
+    }
+    CHECK(!wii || regs[1011] == 0x80100000u);
+    c.exception = 0;
     c.msr = 0x6032u; /* MSR[PR]: usuario */
     c.gpr[5] = 123;
     ppc_fallback_instruction(&c, 0x7CB602A6u, 0x80003500u); /* mfdec r5 */

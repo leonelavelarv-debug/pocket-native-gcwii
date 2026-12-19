@@ -245,6 +245,21 @@ static void instruction_fallback(CPUState* c, u32 raw, u32 cia) {
             if (raw & 1u) break; /* Rc reservado */
             u16 spr = (u16)(ra | (rb << 5));
             u32 reg = (raw >> 21) & 31u;
+            /* Broadway (Wii) añade HID4 (1011) y IBAT4-7/DBAT4-7 (560-575), que
+             * la tabla de Gekko de DolRecomp no conoce: el OSInit de Wii escribe
+             * HID4 y el juego caía en 0x700 (SOUP01, 803A247C). Aquí son
+             * registros de guardar y leer, en modo supervisor. */
+            if (pn_mem.console == PN_CONSOLE_WII && (spr == 1011u || (spr >= 560u && spr <= 575u)) &&
+                c->spr_read && c->spr_write) {
+                if (c->msr & 0x4000u) { /* MSR[PR]: usuario */
+                    ppc_program_exception(c, PPC_PROGRAM_PRIV, cia);
+                    return;
+                }
+                if (xo == 339) c->gpr[reg] = c->spr_read(c, spr, cia);
+                else c->spr_write(c, spr, c->gpr[reg], cia);
+                c->pc = cia + 4u;
+                return;
+            }
             if (xo == 339) {
                 u32 value = ppc_mfspr(c, spr, cia);
                 if (!c->exception) c->gpr[reg] = value;

@@ -27,6 +27,9 @@ for spr in [22, 272, 1008, 1017, 921, 528, 536, 19, 18]:
     words += [spr_op(467, spr, 3), spr_op(339, spr, 4), 0x4E800020] + [NOP]*5
 for op in [spr_op(339, 287, 4), spr_op(467, 284, 3), spr_op(467, 285, 3), spr_op(339, 123, 4)]:
     words += [op, 0x4E800020] + [NOP]*6
+# SPR de Broadway (HID4 e IBAT4U/DBAT7L): en Wii se guardan, en GameCube 0x700
+for spr in [1011, 560, 575]:
+    words += [spr_op(467, spr, 3), spr_op(339, spr, 4), 0x4E800020] + [NOP]*5
 code = b"".join(struct.pack(">I", w) for w in words)
 dol = bytearray(0x100)
 struct.pack_into(">I", dol, 0, 0x100)

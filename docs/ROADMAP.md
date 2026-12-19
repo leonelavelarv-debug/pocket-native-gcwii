@@ -21,6 +21,12 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.10: primer arranque en la consola. SOUP01 llegó a 803A247C (`mtspr HID4, r3`) y caía en
+  0x700: la tabla de SPR de DolRecomp es la de Gekko. En Wii el runtime acepta HID4 (1011) y los
+  BAT 4-7 de Broadway (560-575); HID4 empieza en 0x82000000. Prueba en cpu_ops
+- [x] 0.2.9: en un clon de Windows `name.txt` y `profile.conf` llegan con CRLF y el lanzador se
+  llamaba "Zelda Skyward Sword\r.sh". El kit y run.sh quitan el `\r`, el kit borra lanzadores
+  viejos del mismo juego y `.gitattributes` fija LF para .txt/.conf
 - [x] 0.2.8: el runtime se compila con `-fno-reorder-functions -fno-reorder-blocks-and-partition`.
   Con Skyward Sword el código generado pasa de 128 MiB y queda entre `main()` (en `.text.startup`)
   y las funciones static de main.c (en `.text`); GNU ld no pone puentes para esas llamadas y el

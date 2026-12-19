@@ -111,7 +111,7 @@ else
     [ "$(od -An -tx1 -j24 -N4 "$disc/sys/boot.bin" | tr -d ' \n')" = "5d1c9ea3" ] && wii=1
 fi
 name="${name:-$id}"
-[ -f "$here/titles/$id/name.txt" ] && [ "$name" = "$id" ] && name="$(cat "$here/titles/$id/name.txt")"
+[ -f "$here/titles/$id/name.txt" ] && [ "$name" = "$id" ] && name="$(tr -d '\r' < "$here/titles/$id/name.txt")"
 echo ">> juego $id ($([ $wii = 1 ] && echo Wii || echo GameCube))"
 gen="$work/$id/recomp"
 mkdir -p "$gen"
@@ -338,13 +338,18 @@ mkdir -p "$pm/bin/$id" "$pm/games/$id" "$pm/data/$id"
 cp "$here/build-$id/pocket-native-gcw" "$pm/bin/$id/"
 cp "$here/scripts/device/power.sh" "$here/scripts/device/run.sh" "$pm/"
 cp "$here/packaging/portmaster/README.md" "$here/packaging/portmaster/port.json" "$pm/" 2>/dev/null || true
-[ -f "$here/titles/$id/profile.conf" ] && cp "$here/titles/$id/profile.conf" "$pm/data/$id/"
+# sin \r: un clon de git en Windows deja los .conf/.txt con CRLF
+[ -f "$here/titles/$id/profile.conf" ] && tr -d '\r' < "$here/titles/$id/profile.conf" > "$pm/data/$id/profile.conf"
 # lo generado se reemplaza entero (partidas y ajustes del usuario no se tocan:
 # viven en la tarjeta, en data/$id/nand)
 rm -f "$pm/data/$id/hooks.conf" "$pm/data/$id/rels.bin"
 [ $wii = 1 ] && [ -f "$gen/hooks.conf" ] && cp "$gen/hooks.conf" "$pm/data/$id/"
 [ -n "$relargs" ] && cp "$gen/rels.bin" "$pm/data/$id/"
 echo "Copia aquí tu disco de $id: la ISO de GameCube o la carpeta extraída (sys/ y files/)." > "$pm/games/$id/LEEME.txt"
+# lanzadores viejos de este juego con otro nombre (p. ej. uno con \r al final)
+for old in "$out"/*.sh; do
+    [ -f "$old" ] && grep -qF "./run.sh \"$id\"" "$old" && rm -f "$old"
+done
 sed -e "s/@ID@/$id/g" -e "s/@NAME@/$name/g" -e "s/@SCALE@/$scale/g" -e "s/@WII@/$wii/g" \
     "$here/packaging/portmaster/launcher.sh.in" > "$out/$name.sh"
 chmod +x "$out/$name.sh" "$pm/power.sh" "$pm/run.sh" "$pm/bin/$id/pocket-native-gcw"

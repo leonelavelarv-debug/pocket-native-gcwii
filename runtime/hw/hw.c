@@ -538,6 +538,8 @@ void hw_init(const PnHwConfig* c, CPUState* ctx) {
     wr32(B_DI, 0x04, 0); /* tapa cerrada */
     ctx->spr_read = spr_read;
     ctx->spr_write = spr_write;
+    /* HID4 de Broadway como lo deja el arranque de Wii (bit SBE: BAT 4-7) */
+    if (cfg.wii && !spr_store[1011]) spr_store[1011] = 0x82000000u;
     pads[0].connected = 1;
     pads[0].sx = pads[0].sy = pads[0].cx = pads[0].cy = 128;
 }
