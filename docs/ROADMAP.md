@@ -21,6 +21,10 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.17: diagnóstico del reinicio de SOUP01 (bucle en __OSHotReset, 803AEB90): las 160 primeras
+  peticiones al IOS van al log (open/ioctl/ioctlv y su resultado) y, si el CPU se queda quieto
+  sin cuadros, la cadena de llamadas de la pila. OpenPartition devuelve el TMD de DATA/tmd.bin
+  en vez de ceros
 - [x] 0.2.16: "ERROR #002" de SOUP01. El SDK de IOS55+ compara el IOS en marcha (0x80003140) con el
   que pide el disco (0x80003188); el arranque ponía IOS36 y dejaba 0x3188 a 0. Ahora los dos llevan
   el IOS del TMD de la partición (DATA/tmd.bin de Dolphin) o, sin él, IOS56 v5661. Prueba en

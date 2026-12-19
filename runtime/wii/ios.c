@@ -488,7 +488,41 @@ static int open_device(const char* path, uint32_t mode) {
 }
 
 /* devuelve 0 si la petición queda retenida (sin respuesta) */
+static int handle_req(uint32_t a);
+
+/* Registro de las primeras peticiones al IOS: qué abre el juego, qué ioctl
+ * usa y qué se le contesta. Es lo primero que mirar cuando el SDK se rinde
+ * (reinicio, OSFatal) sin decir por qué. */
+static unsigned trace_left = 160;
 static int handle(uint32_t a) {
+    uint32_t cmd = R32(a), fdn = R32(a + 8);
+    char what[160] = "";
+    static const char* kinds[] = {"libre", "di", "fs", "es", "stm/imm", "stm/evt", "retenido", "archivo"};
+    if (trace_left) {
+        if (cmd == 1) {
+            char path[128];
+            guest_str(R32(a + 0x0C), path, sizeof path);
+            snprintf(what, sizeof what, "open %s", path);
+        } else {
+            const char* k = fdn < 32 && fds[fdn].kind < 8 ? kinds[fds[fdn].kind] : "?";
+            if (cmd == 6 || cmd == 7)
+                snprintf(what, sizeof what, "%s %s 0x%X", cmd == 6 ? "ioctl" : "ioctlv", k, (unsigned)R32(a + 0x0C));
+            else
+                snprintf(what, sizeof what, "%s %s",
+                         cmd == 2 ? "close" : cmd == 3 ? "read" : cmd == 4 ? "write" : cmd == 5 ? "seek" : "?", k);
+        }
+    }
+    int r = handle_req(a);
+    if (trace_left) {
+        trace_left--;
+        if (r) fprintf(stderr, "ios: %s fd %u -> %d\n", what, (unsigned)fdn, (int)(int32_t)R32(a + 4));
+        else fprintf(stderr, "ios: %s fd %u -> retenida\n", what, (unsigned)fdn);
+        if (!trace_left) fprintf(stderr, "ios: (no se registran más peticiones)\n");
+    }
+    return r;
+}
+
+static int handle_req(uint32_t a) {
     uint32_t cmd = R32(a), fdn = R32(a + 8);
     int32_t result = 0;
     Fd* fd = fdn < 32 ? &fds[fdn] : NULL;
@@ -608,7 +642,12 @@ static int handle(uint32_t a) {
                 result = 1;
                 if (nio >= 1) {
                     uint32_t tmd = R32(vec + 8 * nin), tl = R32(vec + 8 * nin + 4);
-                    if (tmd && tl) memset(pn_host(tmd), 0, tl);
+                    /* el TMD de verdad si la extracción lo trae: el SDK lee
+                     * de ahí el IOS que pide el juego */
+                    if (tmd && tl) {
+                        memset(pn_host(tmd), 0, tl);
+                        disc_tmd(pn_host(tmd), tl);
+                    }
                 }
             } else result = 1;
             break;

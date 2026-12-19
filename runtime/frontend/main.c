@@ -309,6 +309,22 @@ static void heartbeat(void) {
             fprintf(stderr, "el juego se detuvo con un mensaje (OSFatal): \"%s\"\n", text);
         else
             fprintf(stderr, "el juego está detenido en %08X sin cuadros (sin mensaje de OSFatal legible)\n", pc);
+        /* Quién llamó: la cadena de marcos de la pila (EABI: [r1] = marco
+         * anterior, [marco+4] = LR guardado). */
+        char trace[256];
+        int at = snprintf(trace, sizeof trace, "pila: lr %08X", (unsigned)*(volatile u32*)&cpu.lr);
+        u32 sp = *(volatile u32*)&cpu.gpr[1];
+        for (int i = 0; i < 12 && at < (int)sizeof trace - 12; i++) {
+            if ((sp & 0xF0000003u) != 0x80000000u || (sp & 0x0FFFFFFFu) >= 0x01800000u) break;
+            const u8* f = pn_host(sp);
+            u32 next = ((u32)f[0] << 24) | ((u32)f[1] << 16) | ((u32)f[2] << 8) | f[3];
+            if (next <= sp || (next & 0xF0000003u) != 0x80000000u || (next & 0x0FFFFFFFu) >= 0x01800000u) break;
+            const u8* l = pn_host(next + 4);
+            u32 lr = ((u32)l[0] << 24) | ((u32)l[1] << 16) | ((u32)l[2] << 8) | l[3];
+            at += snprintf(trace + at, sizeof trace - (size_t)at, " <- %08X", (unsigned)lr);
+            sp = next;
+        }
+        fprintf(stderr, "%s\n", trace);
     }
 }
 

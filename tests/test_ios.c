@@ -23,6 +23,7 @@ void hw_lower(uint32_t c) { raised &= ~c; }
 
 /* disco falso: bytes = índice & 0xFF */
 int disc_read(uint64_t off, void* dst, uint32_t size) { for (uint32_t i = 0; i < size; i++) ((uint8_t*)dst)[i] = (uint8_t)(off + i); return 0; }
+uint32_t disc_tmd(void* dst, uint32_t max) { (void)dst; (void)max; return 0; } /* sin TMD en la prueba */
 
 /* manda una petición y espera respuesta como lo haría el SO */
 #define REQ 0x10100000u

@@ -224,6 +224,20 @@ uint32_t disc_tmd_ios(void) {
     return ios < 256u ? ios : 0;
 }
 
+/* Copia el TMD de la partición (DATA/tmd.bin) en dst; devuelve los bytes
+ * copiados, 0 si no hay. */
+uint32_t disc_tmd(void* dst, uint32_t max) {
+    if (iso || !root[0]) return 0;
+    char path[1100];
+    snprintf(path, sizeof path, "%s/tmd.bin", root);
+    size_t n = 0;
+    uint8_t* tmd = slurp(path, &n);
+    uint32_t k = tmd ? (uint32_t)(n < max ? n : max) : 0;
+    if (k) memcpy(dst, tmd, k);
+    free(tmd);
+    return k;
+}
+
 void disc_close(void) {
     if (iso) fclose(iso);
     iso = NULL;
