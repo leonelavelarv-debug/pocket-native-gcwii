@@ -283,6 +283,36 @@ static void print_stack(void) {
     fprintf(stderr, "%s\n", trace);
 }
 
+/* Hilos del SO del juego (cola de hilos activos en 0x800000DC; OSThread:
+ * contexto con r1 en +4, LR en +0x84, SRR0 en +0x198; estado en +0x2C8,
+ * prioridad en +0x2D0, siguiente activo en +0x2FC). Cuando todo duerme,
+ * dice a qué espera cada uno. Estados: 1 listo, 2 corriendo, 4 esperando. */
+static u32 g32(u32 a) {
+    const u8* p = pn_host(a);
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+}
+static int guest_ram(u32 a) { return (a & 0xF0000003u) == 0x80000000u && (a & 0x0FFFFFFFu) < 0x01800000u; }
+static void print_threads(void) {
+    u32 t = g32(0x800000DCu), cur = g32(0x800000E4u);
+    for (int n = 0; n < 16 && guest_ram(t); n++) {
+        const u8* st = pn_host(t + 0x2C8u);
+        unsigned state = (unsigned)((st[0] << 8) | st[1]);
+        char line[300];
+        int at = snprintf(line, sizeof line, "hilo %08X%s estado %u prio %d pc %08X lr %08X", (unsigned)t,
+                          t == cur ? " (actual)" : "", state, (int)g32(t + 0x2D0u), (unsigned)g32(t + 0x198u),
+                          (unsigned)g32(t + 0x84u));
+        u32 sp = g32(t + 4u);
+        for (int i = 0; i < 8 && guest_ram(sp) && at < (int)sizeof line - 12; i++) {
+            u32 next = g32(sp);
+            if (next <= sp || !guest_ram(next)) break;
+            at += snprintf(line + at, sizeof line - (size_t)at, " <- %08X", (unsigned)g32(next + 4u));
+            sp = next;
+        }
+        fprintf(stderr, "%s\n", line);
+        t = g32(t + 0x2FCu);
+    }
+}
+
 /* Latido en log.txt (cada 5 s; pasados 2 min, cada 30 s). Si el juego se
  * queda en negro o lo cierra la tecla de salida, dice dónde estaba el CPU y
  * si avanzaba. pc/lr se leen desde otro hilo: solo como pista. */
@@ -296,17 +326,18 @@ static void heartbeat(void) {
     next = t + (secs < 120 ? 5000000000ull : 30000000000ull);
     unsigned long long d = *(volatile u64*)&pn_run_stats.dispatches;
     fprintf(stderr, "[%us] cpu pc %08X lr %08X | despachos %llu (+%llu) sin código %llu | VI %u | FIFO %llu KiB"
-                    " | cuadros %u | copias EFB %u\n",
+                    " | cuadros %u | copias EFB %u | esperas %llu\n",
             secs, (unsigned)*(volatile u32*)&cpu.pc, (unsigned)*(volatile u32*)&cpu.lr, d, d - last_disp,
             (unsigned long long)*(volatile u64*)&pn_run_stats.misses,
             atomic_load_explicit(&vi_count, memory_order_relaxed), (unsigned long long)(fifo_bytes >> 10),
-            pn_gpu_stats.frames, pn_gpu_stats.efb_copies);
+            pn_gpu_stats.frames, pn_gpu_stats.efb_copies, (unsigned long long)pn_idle_skips);
     last_disp = d;
     /* sin ningún cuadro todavía: a los 15 y 45 s, dónde gira el juego aunque
      * el pc cambie (un bucle que espera algo del hardware) */
     if (!pn_gpu_stats.frames && (secs == 15u || secs == 45u)) {
         fprintf(stderr, "sin cuadros a los %us: pc %08X | ", secs, (unsigned)*(volatile u32*)&cpu.pc);
         print_stack();
+        print_threads();
     }
     /* OSFatal del SDK: copia su mensaje al principio de la arena (0x81400000),
      * dibuja en el XFB con la fuente de la IPL y termina en PPCHalt. Aquí no se

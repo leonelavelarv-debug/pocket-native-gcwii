@@ -164,11 +164,32 @@ static void pe_apply(void); /* más abajo, con el resto de PE */
  * nuevo origen en vez de pisarlo con el reloj (antes la escritura se perdía). */
 static uint64_t tb_offset, tb_last;
 
+/* El CPU solo espera (bucle de espera, ver pn_run_ext.h): en el próximo
+ * avance el reloj salta hasta el siguiente evento del hardware. */
+static int idle_pending;
+void pn_events_idle(CPUState* ctx) { (void)ctx; idle_pending = 1; }
+static uint64_t next_event(void) {
+    uint64_t next = next_vi;
+    if (next_ai && next_ai < next) next = next_ai;
+    if (dec_armed && !(dec_at(cycles) & 0x80000000u)) {
+        uint64_t at = dec_deadline();
+        if (at < next) next = at;
+    }
+    return next;
+}
+
 void pn_events_advance(CPUState* ctx) {
     s64 used = last_slice - ctx->downcount;
     last_slice = 0;
     uint64_t before = cycles;
     cycles += (uint64_t)(used > 0 ? used : 0);
+    if (idle_pending) {
+        idle_pending = 0;
+        /* una respuesta del IOS o un correo del DSP pendientes también son
+         * eventos: con esas colas no vacías no saltar */
+        uint64_t next = next_event();
+        if (next > cycles && !(cfg.wii && ios_busy()) && !pn_gp_pending()) cycles = next;
+    }
     if (ctx->timebase != tb_last) tb_offset = ctx->timebase - before / TB_DIV;
     ctx->timebase = tb_last = cycles / TB_DIV + tb_offset;
     pe_apply();

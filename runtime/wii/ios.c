@@ -839,6 +839,9 @@ static void queue_reply(uint32_t a) {
     if (q_count < QCAP) replies[(q_head + q_count++) % QCAP] = a;
 }
 
+/* hay respuestas o eventos por entregar: el reloj no debe saltar */
+int ios_busy(void) { return q_count || reply_in_flight || (bt_ev_count && bt_intr_count) || ios_irq_pending(); }
+
 int ios_tick(void) {
     bt_flush();
     if (!reply_in_flight && q_count && !(ctrl & Y1)) {

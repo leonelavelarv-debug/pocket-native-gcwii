@@ -21,6 +21,12 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.22: saltos de reloj en bucles de espera. Con 0.2.21 el audio AX corre (5545 listas) y
+  SOUP01 queda con todos los hilos dormidos y el CPU en el bucle ocioso de SelectThread, pero
+  el reloj del juego avanzaba a ~1/3 (15 VI/s). Un bucle que solo lee y compara y agota su
+  rebanada (patrón de Dolphin) avisa a pn_events_idle y el reloj salta al siguiente evento
+  (no con respuestas del IOS ni gather pipe pendientes). El log lista los hilos del SO
+  (estado, prioridad, pc, pila) si no hay cuadros. Pruebas en cpu_ops y hw_wii
 - [x] 0.2.21: arranque de tareas del DSP y ucode AX (protocolo del ROM: 0x80F3xxxx; DSP_INIT,
   DSP_YIELD tras cada lista 0xBABExxxx, DSP_RESUME a 0xCDD10000; como la HLE de Dolphin).
   Con 0.2.20 el Bluetooth arrancó y SOUP01 quedó en __AXOutInitDSP (AXInit desde

@@ -26,6 +26,16 @@ void pn_run_set_text_sections(const PnTextSection* s, unsigned n);
 typedef struct PnCacheOpStats { uint64_t dcbst, dcbf, dcbi, icbi, unknown; } PnCacheOpStats;
 extern PnCacheOpStats pn_cacheop_stats;
 
+/* Bucles de espera: cuando el código se agota la rebanada dando vueltas
+ * a un bucle que solo lee y compara (esperar una interrupción, un registro
+ * del hardware), el despachador llama a pn_events_idle y el reloj salta al
+ * siguiente evento. Sin esto, en el bucle ocioso del planificador del SO
+ * (SelectThread) el tiempo del juego avanzaba a un tercio de lo normal. */
+struct CPUState;
+void pn_events_idle(struct CPUState* ctx);
+extern uint64_t pn_idle_skips;
+int pn_is_idle_loop(uint32_t pc); /* para las pruebas */
+
 #ifdef __cplusplus
 }
 #endif

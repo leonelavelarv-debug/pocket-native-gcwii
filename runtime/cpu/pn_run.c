@@ -52,6 +52,7 @@ void pn_lookup_invalidate(uint32_t ea, uint32_t len) {
 
 /* ---- ganchos débiles --------------------------------------------------- */
 __attribute__((weak)) void pn_events_advance(CPUState* ctx) { (void)ctx; }
+__attribute__((weak)) void pn_events_idle(CPUState* ctx) { (void)ctx; }
 __attribute__((weak)) s64 pn_events_slice(void) { return 20000; }
 
 /* ---- registro de fallos ------------------------------------------------ */
@@ -348,6 +349,46 @@ static void vector_stub_exec(CPUState* c) {
     return;
 }
 
+/* ---- bucles de espera -------------------------------------------------- */
+/* Un bucle corto que vuelve a pc y solo lee memoria, compara y calcula en
+ * registros: lwz/lhz/lbz (también indexadas), cmp*, andi., rlwinm, ori,
+ * addi/addis, or (mr), sync/isync y saltos condicionales sin enlace. Nada
+ * que escriba memoria, llame o cambie registros especiales: dejar pasar el
+ * tiempo es lo mismo que darle más vueltas. Patrón como el de Dolphin. */
+uint64_t pn_idle_skips;
+static int idle_insn_ok(u32 w) {
+    u32 op = w >> 26, xo = (w >> 1) & 0x3FFu;
+    switch (op) {
+    case 10: case 11: case 14: case 15: case 21: case 24: case 28: case 29:
+    case 32: case 34: case 40: case 42: return 1;
+    case 31:
+        return xo == 0 || xo == 32 || xo == 23 || xo == 87 || xo == 279 || xo == 444 || xo == 598;
+    case 19: return xo == 150;
+    default: return 0;
+    }
+}
+int pn_is_idle_loop(u32 pc) {
+    if ((pc & 3u) || PN_IS_MMIO(pc) || !alias_readable(pc, 32u)) return 0;
+    for (u32 i = 0; i < 8u; i++) {
+        u32 at = pc + 4u * i, w = read_be(pn_host(at));
+        u32 op = w >> 26;
+        if (op == 16 && !(w & 3u)) {                 /* bc sin AA ni LK */
+            u32 target = at + (u32)(s32)(s16)(w & 0xFFFCu);
+            if (target == pc) return i > 0;          /* vuelve al principio */
+            u32 bo = (w >> 21) & 31u;
+            if ((bo & 0x14u) == 0x14u) return 0;     /* salto siempre: fuera del patrón */
+            if (!(bo & 4u)) return 0;                /* usa CTR */
+            continue;                                /* salida del bucle */
+        }
+        if (op == 18 && !(w & 3u)) {                 /* b sin AA ni LK */
+            u32 target = at + (u32)((s32)(w << 6) >> 6 & ~3);
+            return target == pc && i > 0;
+        }
+        if (!idle_insn_ok(w)) return 0;
+    }
+    return 0;
+}
+
 /* Excepciones que el juego sí atiende (su vector tiene código). Las primeras
  * de cada tipo van al log: si el SO del juego no sabe tratarla, acaba en
  * __OSUnhandledException + PPCHalt y la pantalla queda en negro sin más pista.
@@ -413,6 +454,11 @@ PnRunResult pn_run(CPUState* ctx, const PnGame* game, volatile int* quit) {
             if (miss_log) { fprintf(miss_log, "%08X\n", run_pc); fflush(miss_log); }
             pn_run_stats.misses++;
             return PN_RUN_MISS;
+        }
+        if (__builtin_expect(ctx->downcount <= 0, 0) && !ctx->exception && ctx->pc == run_pc &&
+            pn_is_idle_loop(ctx->pc)) {
+            pn_idle_skips++;
+            pn_events_idle(ctx);
         }
     }
     return PN_RUN_QUIT;

@@ -32,6 +32,12 @@ static u32 run_at(CPUState* c, const PnGame* g, u32 pc) {
     return c->pc;
 }
 
+/* el reloj del hardware: aquí cuenta los saltos y libera el bucle */
+static int idle_calls;
+void pn_events_idle(CPUState* ctx) {
+    (void)ctx;
+    if (++idle_calls == 3) pn_host(0x80100000u)[3] = 1;
+}
 static u32 read32(const u8* p) { return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3]; }
 static u32 regs[1024];
 static u32 test_spr_read(CPUState* cpu, u16 spr, u32 pc) {
@@ -162,6 +168,26 @@ int main(int argc, char** argv) {
         CHECK(read32(pn_host(CTX + 12)) == 0x1234u && read32(pn_host(CTX + 0x198)) == 0x80004584u &&
               read32(pn_host(CTX + 0x19C)) == 0x32u && read32(pn_host(CTX + 0x84)) == SENTINEL);
         CHECK((pn_host(CTX + 0x1A3)[0] & 2u) && (c.msr & 0x30u) == 0x30u);
+        c.exception = 0;
+    }
+    /* Bucle que solo lee y compara: al agotar la rebanada el despachador
+     * avisa a pn_events_idle (el reloj salta al siguiente evento). Un bucle
+     * con escrituras no cuenta. */
+    {
+        memset(pn_host(0x80100000u), 0, 4);
+        CHECK(pn_is_idle_loop(0x800035C0u));
+        u32 at = run_at(&c, &g, 0x800035C0u);
+        printf("bucle de espera: %d saltos de reloj, r4 %u\n", idle_calls, c.gpr[4]);
+        CHECK(at == SENTINEL && c.gpr[4] == 99 && idle_calls == 3 && pn_idle_skips == 3);
+        u8 saved[16];
+        memcpy(saved, pn_host(0x80500000u), 16);
+        const u32 with_store[] = {0x90A30004u /* stw r5,4(r3) */, 0x2C050000u, 0x4182FFF8u};
+        for (int i = 0; i < 3; i++) {
+            u8* q = pn_host(0x80500000u + 4u * (u32)i);
+            q[0] = (u8)(with_store[i] >> 24); q[1] = (u8)(with_store[i] >> 16); q[2] = (u8)(with_store[i] >> 8); q[3] = (u8)with_store[i];
+        }
+        CHECK(!pn_is_idle_loop(0x80500000u));
+        memcpy(pn_host(0x80500000u), saved, 16);
         c.exception = 0;
     }
     c.msr = 0x6032u; /* MSR[PR]: usuario */

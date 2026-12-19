@@ -48,6 +48,9 @@ vec = [spr_op(467, 272, 4), D(32, 4, 0, 0xC0), D(36, 3, 4, 12), spr_op(339, 272,
 words += vec + [NOP] * (40 - len(vec))
 for value in [66, 77, 55]:
     words += [0x38800000 | value, 0x4E800020] + [NOP] * 6
+# Bucle de espera en 0x800035C0: lwz r5,0(r3); cmpwi r5,0; beq -8; li r4,99; blr
+words += [D(32, 5, 3, 0), 0x2C050000, (16 << 26) | (12 << 21) | (2 << 16) | (-8 & 0xFFFF),
+          0x38800063, 0x4E800020] + [NOP] * 3
 code = b"".join(struct.pack(">I", w) for w in words)
 dol = bytearray(0x100)
 struct.pack_into(">I", dol, 0, 0x100)

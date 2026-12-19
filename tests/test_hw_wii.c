@@ -7,6 +7,7 @@
  *  - Extracción sin main.dol: el disco no abre.
  * Pocket Native GC/Wii — GPL-3.0-or-later. */
 #include "hw.h"
+#include "pn_run_ext.h"
 #include "pn_cpu.h"
 
 #include <stdio.h>
@@ -125,6 +126,21 @@ int main(void) {
     uint64_t t1 = cpu.timebase;
     step(10);
     CHECK(t1 >= 0x10000000u && cpu.timebase > t1); /* antes: volvía a ~0 */
+
+    /* Bucle de espera: el siguiente avance salta hasta el próximo evento (un
+     * VI a 59.94 Hz son ~12 M ciclos, ~1 M de timebase), no 4000 ciclos */
+    {
+        uint64_t tb0 = cpu.timebase;
+        cpu.downcount = 0;
+        (void)pn_events_slice();
+        cpu.downcount = 0;
+        pn_events_idle(&cpu);
+        pn_events_advance(&cpu);
+        CHECK(cpu.timebase - tb0 > 4000u / 12u + 1u);
+        uint64_t tb1 = cpu.timebase;
+        step(1);                                   /* sin aviso: lo normal */
+        CHECK(cpu.timebase - tb1 <= 4000u / 12u + 1u);
+    }
 
     /* __OSInitAudioSystem (SDK de Wii): reset, dos DMA de ARAM esperando ARINT
      * y un correo al quitar HALT. Antes ARINT no llegaba: bucle infinito

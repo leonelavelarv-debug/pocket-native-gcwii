@@ -20,6 +20,7 @@ void ios_hw_write(unsigned off, uint32_t value, unsigned size);
  * reconoció la anterior. Devuelve 1 si hay interrupción de IPC activa. */
 int ios_tick(void);
 int ios_irq_pending(void);
+int ios_busy(void); /* respuestas o eventos pendientes */
 
 /* Para las pruebas: crea el SYSCONF por defecto en memoria. */
 int ios_sysconf_valid(const uint8_t* b, size_t size); /* lo aceptaría el SDK */
