@@ -21,6 +21,11 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.13: vectores de excepción del SO. OSExceptionInit copia OSExceptionVector a cada vector
+  cambiando `li r3, 0` por el número de la excepción; el alias (32 bytes iguales) ejecutaba el
+  original y todas llegaban como la 0 -> __OSUnhandledException + PPCHalt (SOUP01: 0x800 desde
+  80004584). pn_run interpreta esos tramos (repertorio fijo, se recorren enteros antes de
+  ejecutar). Prueba en cpu_ops con el tramo del SDK (antes r3=0 y el manejador 0)
 - [x] 0.2.12: las excepciones que el juego atiende van al log (las 4 primeras de cada tipo, con
   SRR0/SRR1/instrucción/DAR/DSISR/LR). Con 0.2.11 SOUP01 quedaba en 803A2314 (PPCHalt) llamado desde
   803A6104 (__OSUnhandledException; +0x5F4 respecto de SOUE01): el SO del juego recibió una

@@ -32,6 +32,7 @@ static u32 run_at(CPUState* c, const PnGame* g, u32 pc) {
     return c->pc;
 }
 
+static u32 read32(const u8* p) { return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3]; }
 static u32 regs[1024];
 static u32 test_spr_read(CPUState* cpu, u16 spr, u32 pc) {
     (void)cpu; (void)pc;
@@ -130,6 +131,39 @@ int main(int argc, char** argv) {
     }
     CHECK(!wii || regs[1011] == 0x80100000u);
     c.exception = 0;
+    /* Vector copiado por OSExceptionInit: igual al original salvo `li r3, 7`.
+     * Debe llegar al manejador 7 de la tabla, no al 0 del original. */
+    {
+        const u32 ORIG = 0x800034C0u, VEC = 0x80000800u, CTX = 0x00004000u;
+        memcpy(pn_host(VEC), pn_host(ORIG), 40u * 4u);
+        pn_host(VEC + 26u * 4u)[3] = 7; /* li r3, 7 */
+        memset(pn_host(CTX), 0, 0x200);
+        u8* p = pn_host(0xC0); p[0] = 0; p[1] = 0; p[2] = 0x40; p[3] = 0;
+        p = pn_host(0xD4); p[0] = 0x80; p[1] = 0; p[2] = 0x40; p[3] = 0;
+        const u32 handlers[2][2] = {{0, 0x80003560u}, {7, 0x80003580u}};
+        for (int i = 0; i < 2; i++) {
+            u8* t = pn_host(0x3000u + 4u * handlers[i][0]);
+            u32 h = handlers[i][1];
+            t[0] = (u8)(h >> 24); t[1] = (u8)(h >> 16); t[2] = (u8)(h >> 8); t[3] = (u8)h;
+        }
+        c.exception = PPC_EXC_FP_UNAVAILABLE;
+        c.srr0 = 0x80004584u;
+        c.srr1 = 0x32u; /* RI: recuperable -> tabla */
+        c.msr = 0x2u;
+        c.pc = 0x800u;
+        c.lr = SENTINEL;
+        c.gpr[3] = 0x1234u;
+        c.gpr[4] = 0;
+        volatile int quit = 0;
+        PnRunResult r = pn_run(&c, &g, &quit);
+        printf("vector 0x800: r3 %u r4 %u\n", c.gpr[3], c.gpr[4]);
+        CHECK(r == PN_RUN_MISS && c.pc == SENTINEL);
+        CHECK(c.gpr[3] == 7 && c.gpr[4] == 77);
+        CHECK(read32(pn_host(CTX + 12)) == 0x1234u && read32(pn_host(CTX + 0x198)) == 0x80004584u &&
+              read32(pn_host(CTX + 0x19C)) == 0x32u && read32(pn_host(CTX + 0x84)) == SENTINEL);
+        CHECK((pn_host(CTX + 0x1A3)[0] & 2u) && (c.msr & 0x30u) == 0x30u);
+        c.exception = 0;
+    }
     c.msr = 0x6032u; /* MSR[PR]: usuario */
     c.gpr[5] = 123;
     ppc_fallback_instruction(&c, 0x7CB602A6u, 0x80003500u); /* mfdec r5 */

@@ -217,6 +217,137 @@ static PnFunction resolve(const PnGame* game, u32 pc, u32* run_pc) {
     return fn;
 }
 
+/* ---- vectores de excepción del SO ------------------------------------- */
+/* OSExceptionInit copia OSExceptionVector a cada vector (0x100, 0x200...) y
+ * en cada copia cambia una instrucción, `li r3, N`, por el número de la
+ * excepción. Los primeros 32 bytes son iguales al original, así que el alias
+ * ejecutaba la versión recompilada del ORIGINAL, que tiene `li r3, 0`: toda
+ * excepción llegaba como la 0 y acababa en __OSUnhandledException + PPCHalt
+ * (SOUP01: la 0x800 de FP no disponible en __OSInitAudioSystem).
+ * Estos tramos son cortos y de un repertorio fijo (mtsprg/mfspr, lwz/stw,
+ * lhz/sth, ori, mfcr, mfmsr, mr, li/lis/addi, rlwinm, bne, b, rfi): aquí se
+ * interpretan tal como están en la RAM. Antes de tocar nada se recorre el
+ * tramo entero; con una sola instrucción desconocida se usa el despacho
+ * normal. */
+#define VEC_MAX_INSNS 64u
+
+static int vec_readable(u32 a) {
+    a &= PN_CANON_MASK;
+    return !(a & 3u) && a < PN_MEM1_SIZE - 4u;
+}
+
+static int vec_supported(u32 w) {
+    u32 op = w >> 26, xo = (w >> 1) & 0x3FFu;
+    switch (op) {
+    case 14: case 15: case 24: case 32: case 36: case 40: case 44: return 1;
+    case 21: return 1;                                  /* rlwinm(.) */
+    case 18: return (w & 3u) == 0;                      /* b, sin AA/LK */
+    case 16: {                                          /* bc 4/12/20, sin AA/LK */
+        u32 bo = (w >> 21) & 31u;
+        return (w & 3u) == 0 && (bo == 4u || bo == 12u || bo == 20u);
+    }
+    case 19: return xo == 50u || xo == 150u;            /* rfi, isync */
+    case 31:
+        if (w & 1u) return 0;
+        return xo == 339u || xo == 467u || xo == 19u || xo == 83u || xo == 444u || xo == 598u;
+    default: return 0;
+    }
+}
+
+/* Recorre los caminos desde pc hasta rfi. 1 si todo es interpretable. */
+static int vec_scan(u32 pc, unsigned depth) {
+    for (u32 n = 0; n < VEC_MAX_INSNS; n++, pc += 4u) {
+        if (!vec_readable(pc)) return 0;
+        u32 w = read_be(pn_host(pc));
+        if (!vec_supported(w)) return 0;
+        u32 op = w >> 26;
+        if (op == 19 && ((w >> 1) & 0x3FFu) == 50u) return 1; /* rfi */
+        if (op == 18) {
+            s32 d = (s32)(w << 6) >> 6 & ~3;
+            return depth < 4u && vec_scan(pc + (u32)d, depth + 1u);
+        }
+        if (op == 16) {
+            s32 d = (s32)(s16)(w & 0xFFFCu);
+            if (((w >> 21) & 31u) == 20u) return depth < 4u && vec_scan(pc + (u32)d, depth + 1u);
+            if (depth >= 4u || !vec_scan(pc + (u32)d, depth + 1u)) return 0;
+        }
+    }
+    return 0;
+}
+
+static u32 vec_mask(u32 mb, u32 me) {
+    u32 m = (mb <= me) ? ((0xFFFFFFFFu >> mb) & (0xFFFFFFFFu << (31u - me)))
+                       : ((0xFFFFFFFFu >> mb) | (0xFFFFFFFFu << (31u - me)));
+    return m;
+}
+
+static void vec_cr0(CPUState* c, u32 v) {
+    u32 f = (s32)v < 0 ? 8u : v ? 4u : 2u;
+    if (c->xer & 0x80000000u) f |= 1u;
+    c->cr = (c->cr & 0x0FFFFFFFu) | (f << 28);
+}
+
+static int vector_stub_ok(u32 pc) {
+    u32 a = pc & PN_CANON_MASK;
+    return a >= 0x100u && a < 0x1800u && vec_scan(pc, 0);
+}
+
+/* Ejecuta el tramo hasta su rfi (o hasta una excepción, que deja pc en su
+ * vector). Llamar solo si vector_stub_ok(pc). */
+static void vector_stub_exec(CPUState* c) {
+    u32 pc = c->pc;
+    for (u32 n = 0; n < 4u * VEC_MAX_INSNS; n++) {
+        u32 w = read_be(pn_host(pc));
+        u32 op = w >> 26, rd = (w >> 21) & 31u, ra = (w >> 16) & 31u, rb = (w >> 11) & 31u;
+        s32 simm = (s16)(w & 0xFFFFu);
+        u32 uimm = w & 0xFFFFu, ea = (ra ? c->gpr[ra] : 0u) + (u32)simm;
+        u32 next = pc + 4u;
+        c->downcount--;
+        switch (op) {
+        case 14: c->gpr[rd] = (ra ? c->gpr[ra] : 0u) + (u32)simm; break;
+        case 15: c->gpr[rd] = (ra ? c->gpr[ra] : 0u) + (uimm << 16); break;
+        case 24: c->gpr[ra] = c->gpr[rd] | uimm; break;
+        case 21: {
+            u32 sh = rb, mb = (w >> 6) & 31u, me = (w >> 1) & 31u;
+            u32 r = sh ? (c->gpr[rd] << sh) | (c->gpr[rd] >> (32u - sh)) : c->gpr[rd];
+            c->gpr[ra] = r & vec_mask(mb, me);
+            if (w & 1u) vec_cr0(c, c->gpr[ra]);
+            break;
+        }
+        case 32: if (!vec_readable(ea)) return; c->gpr[rd] = read_be(pn_host(ea)); break;
+        case 40: if (!vec_readable(ea & ~3u)) return;
+                 { const u8* p = pn_host(ea); c->gpr[rd] = ((u32)p[0] << 8) | p[1]; } break;
+        case 36: if (!vec_readable(ea)) return;
+                 { u8* p = pn_host(ea); u32 v = c->gpr[rd];
+                   p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)v; } break;
+        case 44: if (!vec_readable(ea & ~3u)) return;
+                 { u8* p = pn_host(ea); p[0] = (u8)(c->gpr[rd] >> 8); p[1] = (u8)c->gpr[rd]; } break;
+        case 18: next = pc + (u32)((s32)(w << 6) >> 6 & ~3); break;
+        case 16: {
+            u32 bo = rd, bit = (c->cr >> (31u - ra)) & 1u;
+            if (bo == 20u || (bo == 12u && bit) || (bo == 4u && !bit)) next = pc + (u32)(s32)(s16)(w & 0xFFFCu);
+            break;
+        }
+        case 19:
+            if (((w >> 1) & 0x3FFu) == 50u) { ppc_rfi(c, pc); return; }
+            break; /* isync */
+        case 31: {
+            u32 xo = (w >> 1) & 0x3FFu;
+            u16 spr = (u16)(ra | (rb << 5));
+            if (xo == 339u) { u32 v = ppc_mfspr(c, spr, pc); if (c->exception) return; c->gpr[rd] = v; }
+            else if (xo == 467u) { ppc_mtspr(c, spr, c->gpr[rd], pc); if (c->exception) return; }
+            else if (xo == 19u) c->gpr[rd] = c->cr;
+            else if (xo == 83u) c->gpr[rd] = c->msr;
+            else if (xo == 444u) c->gpr[ra] = c->gpr[rd] | c->gpr[rb];
+            break; /* 598: sync */
+        }
+        }
+        pc = next;
+        c->pc = pc;
+    }
+    return;
+}
+
 /* Excepciones que el juego sí atiende (su vector tiene código). Las primeras
  * de cada tipo van al log: si el SO del juego no sabe tratarla, acaba en
  * __OSUnhandledException + PPCHalt y la pantalla queda en negro sin más pista.
@@ -237,6 +368,13 @@ PnRunResult pn_run(CPUState* ctx, const PnGame* game, volatile int* quit) {
         if (ctx->downcount <= 0) {
             pn_events_advance(ctx); /* puede poner una interrupción */
             ctx->downcount = pn_events_slice();
+        }
+        if (__builtin_expect((ctx->pc & PN_CANON_MASK) - 0x100u < 0x1700u, 0) && vector_stub_ok(ctx->pc)) {
+            if (ctx->exception) log_exception(ctx);
+            ctx->exception = 0;
+            vector_stub_exec(ctx);
+            pn_run_stats.dispatches++;
+            continue;
         }
         u32 run_pc;
         PnFunction fn = resolve(game, ctx->pc, &run_pc);
