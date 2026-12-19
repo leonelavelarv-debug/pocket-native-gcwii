@@ -12,7 +12,7 @@ para 3DS: todo lo pesado en la PC, solo lo indispensable en la consola.
 
 > No trae código, datos ni shaders de Nintendo. Necesitas tu propio disco.
 
-## Estado (0.2.13)
+## Estado (0.2.14)
 
 Base completa y probada en la PC; **todavía sin juego comercial arrancado**.
 Ver [docs/ROADMAP.md](docs/ROADMAP.md).

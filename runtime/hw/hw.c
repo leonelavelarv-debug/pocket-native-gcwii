@@ -19,6 +19,7 @@
 #include "../wii/ios.h"
 
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -311,6 +312,33 @@ static int dsp_mail_head, dsp_mail_count;
 static void dsp_send(uint32_t m) {
     if (dsp_mail_count < 16) dsp_mail_out[(dsp_mail_head + dsp_mail_count++) & 15] = m;
 }
+/* ARAM: 16 MiB del DSP (en Wii no existe, pero __OSInitAudioSystem hace dos
+ * DMA de 32 bytes con ella y espera ARINT; sin esto, bucle infinito en el
+ * arranque de todos los juegos). Se reserva al primer uso. Dirección del
+ * contador: bit 31 = 1 lee de ARAM a la RAM principal. */
+static uint8_t* aram;
+#define ARAM_SIZE (16u << 20)
+static int main_ram_ok(uint32_t a, uint32_t n) {
+    a &= 0x3FFFFFFFu;
+    if (a < 0x01800000u) return n <= 0x01800000u - a;
+    if (cfg.wii && a >= 0x10000000u && a < 0x14000000u) return n <= 0x14000000u - a;
+    return 0;
+}
+static void aram_dma(void) {
+    uint32_t mm = rd32(B_DSP, 0x20) & 0x1FFFFFE0u, ar = rd32(B_DSP, 0x24) & (ARAM_SIZE - 32u);
+    uint32_t cnt = rd32(B_DSP, 0x28), len = cnt & 0x7FFFFFE0u;
+    if (len && !aram) aram = calloc(ARAM_SIZE, 1);
+    if (len > ARAM_SIZE - ar) len = ARAM_SIZE - ar;
+    if (aram && len && main_ram_ok(mm, len)) {
+        if (cnt & 0x80000000u) memcpy(pn_host(mm), aram + ar, len);
+        else memcpy(aram + ar, pn_host(mm), len);
+    }
+    wr32(B_DSP, 0x28, cnt & 0x80000000u); /* cuenta a cero: terminado */
+    uint16_t cr = (uint16_t)(rd16(B_DSP, 0x0A) | 0x20); /* ARINT */
+    wr16(B_DSP, 0x0A, cr);
+    if (cr & 0x40) hw_raise(PI_INT_DSP);
+}
+
 static void (*audio_sink)(const int16_t* be_stereo, unsigned frames, unsigned rate);
 void hw_set_audio_sink(void (*sink)(const int16_t*, unsigned, unsigned)) { audio_sink = sink; }
 
@@ -490,10 +518,15 @@ void pn_mmio_write(uint32_t ea, uint32_t v, unsigned size) {
                 dsp_mail_count = 0;
                 dsp_send(0x8071FEEDu);
             }
+            /* Al quitar HALT corre el código de arranque que el SO copió (el
+             * DSPInitCode de __OSInitAudioSystem): responde con un correo.
+             * Dolphin (INITUCode) manda 0x80544348. */
+            else if ((old & 0x4) && !(cr & 0x4) && !dsp_mail_count) dsp_send(0x80544348u);
             wr16(B_DSP, 0x0A, cr);
             if (!(cr & 0xA8)) hw_lower(PI_INT_DSP);
         }
         if (aligned == 0x34 && (rd16(B_DSP, 0x36) & 0x8000u) && !next_ai) ai_dma_start();
+        if (off <= 0x2A && off + size >= 0x2C) aram_dma(); /* se dispara al escribir la cuenta baja */
         break;
     case B_EXI:
         if ((aligned % 0x14) == 0x0C && (now & 1u)) { /* transferencia: sin dispositivos, lista ya */

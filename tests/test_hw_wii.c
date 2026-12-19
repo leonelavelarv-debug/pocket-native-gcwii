@@ -125,6 +125,32 @@ int main(void) {
     uint64_t t1 = cpu.timebase;
     step(10);
     CHECK(t1 >= 0x10000000u && cpu.timebase > t1); /* antes: volvía a ~0 */
+
+    /* __OSInitAudioSystem (SDK de Wii): reset, dos DMA de ARAM esperando ARINT
+     * y un correo al quitar HALT. Antes ARINT no llegaba: bucle infinito
+     * (SOUP01 en 803A4958). */
+    pn_w16(&cpu, 0xCC00500Au, 0x08AC);                      /* HALT | ints | RES */
+    pn_w16(&cpu, 0xCC00500Au, (u16)(pn_r16(&cpu, 0xCC00500Au) | 1));
+    CHECK(!(pn_r16(&cpu, 0xCC00500Au) & 1));
+    CHECK(pn_r16(&cpu, 0xCC005004u) == 0x8071 && pn_r16(&cpu, 0xCC005006u) == 0xFEED);
+    CHECK(!(pn_r16(&cpu, 0xCC005004u) & 0x8000));
+    for (int i = 0; i < 32; i++) pn_host(0x01000000u)[i] = (uint8_t)(i * 7 + 1);
+    pn_w32(&cpu, 0xCC005020u, 0x01000000u);
+    pn_w32(&cpu, 0xCC005024u, 0);
+    pn_w32(&cpu, 0xCC005028u, 32);
+    u16 csr = pn_r16(&cpu, 0xCC00500Au);
+    CHECK(csr & 0x20);                                       /* ARINT */
+    pn_w16(&cpu, 0xCC00500Au, csr);                          /* reconocer */
+    CHECK(!(pn_r16(&cpu, 0xCC00500Au) & 0x20));
+    pn_w32(&cpu, 0xCC005020u, 0x01000100u);                  /* de vuelta, de ARAM a RAM */
+    pn_w32(&cpu, 0xCC005024u, 0);
+    pn_w16(&cpu, 0xCC005028u, 0x8000);
+    pn_w16(&cpu, 0xCC00502Au, 32);                           /* dos escrituras de 16 bits */
+    CHECK(pn_r16(&cpu, 0xCC00500Au) & 0x20);
+    CHECK(memcmp(pn_host(0x01000000u), pn_host(0x01000100u), 32) == 0);
+    pn_w16(&cpu, 0xCC00500Au, (u16)(pn_r16(&cpu, 0xCC00500Au) & ~0x4));   /* quitar HALT */
+    CHECK(pn_r16(&cpu, 0xCC005004u) & 0x8000);
+    (void)pn_r16(&cpu, 0xCC005006u);
     pn_mem_shutdown();
 
     /* ---------------- GameCube ---------------- */
@@ -176,6 +202,6 @@ int main(void) {
     pn_mem_shutdown();
 
     if (failures) return 1;
-    puts("hardware: AI/IPC en Wii, DMA desde MEM2, VI DI1, timebase y errores de disco OK");
+    puts("hardware: ARAM/DSP al arrancar, AI/IPC en Wii, DMA desde MEM2, VI DI1, timebase y errores de disco OK");
     return 0;
 }

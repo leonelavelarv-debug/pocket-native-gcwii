@@ -21,6 +21,9 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.14: DMA de ARAM (0xCC005020-2A) con ARINT, y el correo 0x80544348 del código de arranque
+  del DSP al quitar HALT. __OSInitAudioSystem esperaba ARINT para siempre (SOUP01 en 803A4958,
+  __OSInitAudioSystem+0xC4). Prueba en hw_wii con la secuencia del SDK
 - [x] 0.2.13: vectores de excepción del SO. OSExceptionInit copia OSExceptionVector a cada vector
   cambiando `li r3, 0` por el número de la excepción; el alias (32 bytes iguales) ejecutaba el
   original y todas llegaban como la 0 -> __OSUnhandledException + PPCHalt (SOUP01: 0x800 desde
