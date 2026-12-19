@@ -21,6 +21,12 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.25: listas de dibujo (GXBeginDisplayList). Si el FIFO de la CPU (PI 0x0C) no es el de la
+  GPU (CP 0x20), lo que sale del gather pipe se guarda en la RAM en el puntero de escritura de PI
+  y no va a la GPU. Antes las listas de EGG::DrawGX se analizaban como si se dibujaran, con un
+  formato de vértices ajeno (el SDK no escribe VCD/VAT dentro de una lista): la FIFO se
+  desincronizaba (SOUP01: "dibujo" B3 de 24323 bytes, GXDrawDone tragado) y luego CALL_DL leía
+  una lista vacía. Prueba en gp_flush
 - [x] 0.2.24: el gather pipe recoge toda la página 0x0C008000-0x0C008FFF. Las escrituras de 8 bytes
   (stfd/psq_st, p. ej. GXLoadPosMtxImm) se parten en dos y la segunda mitad iba a 0xCC008004,
   donde se perdía: la FIFO se desincronizaba y el analizador esperaba 21387 bytes de un "dibujo"

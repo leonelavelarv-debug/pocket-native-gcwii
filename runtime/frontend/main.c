@@ -60,7 +60,7 @@ static SDL_mutex* ring_lock;
 static SDL_cond* ring_cond;
 
 static void gp_sink(const uint8_t* p, size_t n) {
-    hw_fifo_advance(n);
+    if (hw_fifo_route(p, n)) return; /* lista de dibujo: a la RAM, no a la GPU */
     while (n) {
         size_t w = atomic_load_explicit(&ring_w, memory_order_relaxed);
         size_t free_bytes = RING - (w - atomic_load_explicit(&ring_r, memory_order_acquire));
@@ -342,9 +342,10 @@ static void heartbeat(void) {
         gx_fifo_state(&pend, &cmd, &need);
         hw_debug(&mask, &cause, &pesr, &fin, &blocked);
         fprintf(stderr, "  gpu: esperando %zu bytes (cmd %02X, pide %zu) | BP45 %llu | PE finish %llu | PE_SR %04X"
-                        " | PI máscara %08X causa %08X | saltos impedidos %llu\n",
+                        " | PI máscara %08X causa %08X | saltos impedidos %llu | listas %llu bytes\n",
                 pend, cmd, need, (unsigned long long)gx_draw_done_seen, (unsigned long long)fin, (unsigned)pesr,
-                (unsigned)mask, (unsigned)cause, (unsigned long long)blocked);
+                (unsigned)mask, (unsigned)cause, (unsigned long long)blocked,
+                (unsigned long long)hw_fifo_dl_bytes());
     }
     /* sin ningún cuadro todavía: a los 15 y 45 s, dónde gira el juego aunque
      * el pc cambie (un bucle que espera algo del hardware) */

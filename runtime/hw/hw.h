@@ -49,6 +49,9 @@ void hw_set_audio_sink(void (*sink)(const int16_t* be_stereo, unsigned frames, u
 void hw_raise(uint32_t pi_cause);
 void hw_lower(uint32_t pi_cause);
 uint64_t hw_dsp_lists(void);
+/* salida del gather pipe: 1 si era una lista de dibujo y quedó en RAM, 0 si va a la GPU */
+int hw_fifo_route(const uint8_t* p, size_t n);
+uint64_t hw_fifo_dl_bytes(void);
 /* para el latido: máscara y causa del PI, PE_INTSR, PE finish aplicados,
  * saltos de reloj impedidos (IOS o gather pipe pendientes) */
 void hw_debug(uint32_t* pi_mask, uint32_t* pi_cause, uint32_t* pe_sr, uint64_t* finishes, uint64_t* idle_blocked); /* listas de órdenes AX recibidas por el DSP */

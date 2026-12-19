@@ -166,6 +166,7 @@ static uint64_t tb_offset, tb_last;
 
 /* El CPU solo espera (bucle de espera, ver pn_run_ext.h): en el próximo
  * avance el reloj salta hasta el siguiente evento del hardware. */
+static uint64_t fifo_dl_bytes; /* bytes de listas de dibujo guardados en RAM */
 static int idle_pending;
 static uint64_t pe_finishes, idle_blocked_count;
 void pn_events_idle(CPUState* ctx) { (void)ctx; idle_pending = 1; }
@@ -653,6 +654,33 @@ void hw_fifo_advance(size_t bytes) {
     wr32(B_PI, 0x14, wp);
 }
 
+/* ¿Adónde va lo que sale del gather pipe? Normalmente el FIFO de la CPU
+ * (PI 0x0C-0x14) es el mismo que lee la GPU (CP 0x20-0x26) y los datos van
+ * a la GPU. Entre GXBeginDisplayList y GXEndDisplayList el SDK apunta el FIFO
+ * de la CPU a un búfer en RAM (la lista de dibujo) y la GPU no ve nada:
+ * esos bytes se guardan en la RAM en el puntero de escritura de PI y se
+ * devuelve 1. Antes iban a la GPU, que los analizaba con un formato de
+ * vértices que no era el suyo (el SDK no escribe VCD/VAT dentro de una lista)
+ * y se desincronizaba: SOUP01, EGG::DrawGX crea listas al arrancar y el
+ * analizador se quedaba esperando un "dibujo" B3 que se tragaba GXDrawDone. */
+int hw_fifo_route(const uint8_t* p, size_t n) {
+    uint32_t pi_base = rd32(B_PI, 0x0C) & 0x1FFFFFE0u, pi_end = rd32(B_PI, 0x10) & 0x1FFFFFE0u;
+    uint32_t cp_base = (((uint32_t)rd16(B_CP, 0x22) << 16) | rd16(B_CP, 0x20)) & 0x1FFFFFE0u;
+    /* bits bajos: por si el registro alto del CP guarda menos bits que el de PI */
+    if (!pi_base || !cp_base || ((pi_base ^ cp_base) & 0x03FFFFE0u) == 0 || pi_end <= pi_base) {
+        hw_fifo_advance(n);
+        return 0;
+    }
+    uint32_t wp = rd32(B_PI, 0x14) & 0x1FFFFFFFu;
+    if (wp < pi_base || wp > pi_end) wp = pi_base;
+    uint32_t room = pi_end - wp, k = n < room ? (uint32_t)n : room;
+    if (k && main_ram_ok(wp, k)) memcpy(pn_host(wp), p, k);
+    fifo_dl_bytes += k;
+    wr32(B_PI, 0x14, wp + k); /* lleno: se queda en el final, como el desbordamiento del SDK */
+    return 1;
+}
+uint64_t hw_fifo_dl_bytes(void) { return fifo_dl_bytes; }
+
 void hw_init(const PnHwConfig* c, CPUState* ctx) {
     cfg = *c;
     if (cfg.cpu_hz <= 0) cfg.cpu_hz = cfg.wii ? 729000000.0 : 486000000.0;
@@ -670,6 +698,7 @@ void hw_init(const PnHwConfig* c, CPUState* ctx) {
     dsp_state = DSPS_ROM;
     dsp_rom_param = 0;
     dsp_cmdlists = 0;
+    fifo_dl_bytes = 0;
     memset(spr_store, 0, sizeof spr_store);
     last_slice = 0;
     dec_armed = 0;

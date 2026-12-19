@@ -21,7 +21,11 @@ static int failures;
 
 /* el hilo GPU, en línea: el sink alimenta el analizador GX real */
 static size_t delivered;
-static void sink(const uint8_t* p, size_t n) { delivered += n; gx_fifo_feed(p, n); }
+static void sink(const uint8_t* p, size_t n) {
+    if (hw_fifo_route(p, n)) return; /* como el frontal: las listas de dibujo van a la RAM */
+    delivered += n;
+    gx_fifo_feed(p, n);
+}
 static void sync_point(void) {
     if (gx.draw_done) { gx.draw_done = 0; hw_pe_finish(); }
     if (gx.token_hit) { gx.token_hit = 0; if (gx.token_irq) hw_pe_token((uint16_t)gx.pe_token); else hw_pe_set_token((uint16_t)gx.pe_token); }
@@ -98,8 +102,7 @@ int main(void) {
            (unsigned long long)pn_gp_stats.sync, (unsigned long long)pn_gp_stats.mmio,
            (unsigned long long)pn_gp_stats.latency, (unsigned long long)pn_gp_stats.flushes);
     CHECK(pn_gp_stats.sync >= 1 && pn_gp_stats.mmio >= 1 && pn_gp_stats.latency >= 1);
-    pn_mem_shutdown();
-    /* 4) escrituras de 8 bytes (stfd/psq_st: GXLoadPosMtxImm) enteras. Antes
+    /* 4b) escrituras de 8 bytes (stfd/psq_st: GXLoadPosMtxImm) enteras. Antes
      * la segunda mitad iba a 0xCC008004 y se perdía: la FIFO se desincronizaba */
     {
         size_t before = delivered;
@@ -115,6 +118,35 @@ int main(void) {
         clear_pe(&cpu);
     }
 
+    /* 5) GXBeginDisplayList: el FIFO de la CPU apunta a un búfer en RAM y el
+     * de la GPU sigue en el suyo. Lo escrito queda en la lista (RAM) y la GPU
+     * no ve nada; al volver al FIFO normal todo sigue igual. Antes la lista
+     * iba a la GPU y la desincronizaba. */
+    {
+        const uint32_t GP = 0x00200000u, DL = 0x00300000u;
+        pn_w16(&cpu, 0xCC000020u, (uint16_t)GP); pn_w16(&cpu, 0xCC000022u, (uint16_t)(GP >> 16)); /* CP: base */
+        pn_w32(&cpu, 0xCC00300Cu, DL);          /* PI: base, final y escritura de la lista */
+        pn_w32(&cpu, 0xCC003010u, DL + 0x1000u);
+        pn_w32(&cpu, 0xCC003014u, DL);
+        size_t before = delivered;
+        pn_w8(&cpu, 0xCC008000u, 0xB3);         /* un "dibujo" con otro formato de vértices */
+        pn_w16(&cpu, 0xCC008000u, 0x5555);
+        for (int i = 0; i < 29; i++) pn_w8(&cpu, 0xCC008000u, (uint8_t)i);
+        ppc_memory_fence();
+        CHECK(delivered == before);                              /* la GPU no lo ve */
+        CHECK(pn_r32(&cpu, 0xCC003014u) == DL + 32u);            /* tamaño de la lista */
+        CHECK(pn_host(DL)[0] == 0xB3 && pn_host(DL)[1] == 0x55 && pn_host(DL)[31] == 28);
+        pn_w32(&cpu, 0xCC00300Cu, GP);          /* GXEndDisplayList: vuelve el FIFO normal */
+        pn_w32(&cpu, 0xCC003010u, GP + 0x10000u);
+        pn_w32(&cpu, 0xCC003014u, GP);
+        draw_done_burst(&cpu, 0x45000002u);
+        ppc_memory_fence();
+        CHECK(delivered == before + 32);
+        CHECK(pi_cause() & PI_INT_PE_FINISH);                    /* la GPU sigue en sincronía */
+        clear_pe(&cpu);
+    }
+
+    pn_mem_shutdown();
     if (failures) return 1;
     puts("gather pipe: sync, lectura de PE y latencia entregan el último bloque OK");
     return 0;
