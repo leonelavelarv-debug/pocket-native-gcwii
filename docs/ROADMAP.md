@@ -21,6 +21,10 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.12: las excepciones que el juego atiende van al log (las 4 primeras de cada tipo, con
+  SRR0/SRR1/instrucción/DAR/DSISR/LR). Con 0.2.11 SOUP01 quedaba en 803A2314 (PPCHalt) llamado desde
+  803A6104 (__OSUnhandledException; +0x5F4 respecto de SOUE01): el SO del juego recibió una
+  excepción que no sabe tratar y se detuvo
 - [x] 0.2.11: latido en log.txt cada 5 s (luego cada 30 s): pc/lr del CPU, despachos, VI, bytes
   de FIFO, cuadros y copias del EFB. Con 0.2.10 el log quedaba mudo tras cargar los RELs y no
   se sabía si el juego avanzaba, esperaba o se había colgado

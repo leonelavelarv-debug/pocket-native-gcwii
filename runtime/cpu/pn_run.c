@@ -217,6 +217,20 @@ static PnFunction resolve(const PnGame* game, u32 pc, u32* run_pc) {
     return fn;
 }
 
+/* Excepciones que el juego sí atiende (su vector tiene código). Las primeras
+ * de cada tipo van al log: si el SO del juego no sabe tratarla, acaba en
+ * __OSUnhandledException + PPCHalt y la pantalla queda en negro sin más pista.
+ * FP no disponible (0x800) es normal: el SDK cambia el contexto FPU así. */
+static void log_exception(const CPUState* ctx) {
+    static unsigned seen[32];
+    unsigned kind = (unsigned)__builtin_ctz(ctx->exception);
+    if (kind >= 32 || seen[kind]++ >= 4u) return;
+    u32 insn = PN_IS_MMIO(ctx->srr0) ? 0 : read_be(pn_host(ctx->srr0));
+    fprintf(stderr, "excepción del juego %04X: SRR0 %08X SRR1 %08X instrucción %08X DAR %08X DSISR %08X LR %08X%s\n",
+            ctx->pc, ctx->srr0, ctx->srr1, insn, ctx->dar, ctx->dsisr, ctx->lr,
+            seen[kind] == 4u ? " (no se registran más de este tipo)" : "");
+}
+
 PnRunResult pn_run(CPUState* ctx, const PnGame* game, volatile int* quit) {
     ctx->downcount = pn_events_slice();
     while (!__atomic_load_n(quit, __ATOMIC_ACQUIRE)) { /* la pone otro hilo */
@@ -248,6 +262,7 @@ PnRunResult pn_run(CPUState* ctx, const PnGame* game, volatile int* quit) {
         }
         /* Solo consumir la excepción si hay código para su vector.
          * Un MISS conserva la causa real para el diagnóstico del frontal. */
+        if (__builtin_expect(ctx->exception != 0, 0)) log_exception(ctx);
         ctx->exception = 0;
         ctx->pc = run_pc;
         s64 before = ctx->downcount;
