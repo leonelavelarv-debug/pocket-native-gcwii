@@ -48,6 +48,7 @@ void hw_pe_set_token(uint16_t token); /* BP 0x47: solo el valor */
 void hw_set_audio_sink(void (*sink)(const int16_t* be_stereo, unsigned frames, unsigned rate));
 void hw_raise(uint32_t pi_cause);
 void hw_lower(uint32_t pi_cause);
+uint64_t hw_dsp_lists(void); /* listas de órdenes AX recibidas por el DSP */
 
 /* ---- disco ---- */
 int disc_open(const char* path); /* ISO de GC, o carpeta extraída (sys/ + files/) */

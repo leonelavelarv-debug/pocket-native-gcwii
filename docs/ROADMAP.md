@@ -21,6 +21,11 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.21: arranque de tareas del DSP y ucode AX (protocolo del ROM: 0x80F3xxxx; DSP_INIT,
+  DSP_YIELD tras cada lista 0xBABExxxx, DSP_RESUME a 0xCDD10000; como la HLE de Dolphin).
+  Con 0.2.20 el Bluetooth arrancó y SOUP01 quedó en __AXOutInitDSP (AXInit desde
+  dSndMgr_c::setup) esperando DSP_INIT. La lista de órdenes aún no se ejecuta: silencio.
+  Prueba en hw_wii
 - [x] 0.2.20: controlador HCI mínimo en /dev/usb/oh1/57e/305. SOUP01 pasó el vídeo de MotionPlus y
   se quedó girando en BTA_DmIsDeviceUp: la pila Bluetooth del SDK espera respuesta a cada orden
   HCI (Reset, Read Buffer Size, Read BD_ADDR...). Cada orden recibe su Command Complete (o

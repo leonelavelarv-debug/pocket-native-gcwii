@@ -151,6 +151,32 @@ int main(void) {
     pn_w16(&cpu, 0xCC00500Au, (u16)(pn_r16(&cpu, 0xCC00500Au) & ~0x4));   /* quitar HALT */
     CHECK(pn_r16(&cpu, 0xCC005004u) & 0x8000);
     (void)pn_r16(&cpu, 0xCC005006u);
+
+    /* DSPAddTask (gestor de tareas del SDK) arranca el ucode AX con el
+     * protocolo del ROM; el ucode responde DSP_INIT con interrupción. Luego
+     * una lista de órdenes recibe DSP_YIELD y 0xCDD10000, DSP_RESUME. Antes:
+     * nada, y AXInit esperaba para siempre (SOUP01, __AXOutInitDSP). */
+    pn_w16(&cpu, 0xCC00500Au, 0x08AC | 0x100);                 /* reset + DSPINTMSK */
+    pn_w16(&cpu, 0xCC00500Au, (u16)(pn_r16(&cpu, 0xCC00500Au) | 1));
+    CHECK(pn_r16(&cpu, 0xCC005004u) == 0x8071); (void)pn_r16(&cpu, 0xCC005006u);
+    pn_w32(&cpu, 0xCC003000u, PI_INT_DSP); hw_lower(PI_INT_DSP);
+    const uint32_t boot[] = {0x80F3A001u, 0x01234560u, 0x80F3C002u, 0, 0x80F3A002u, 0x2000,
+                             0x80F3B002u, 0, 0x80F3D001u, 0x10};
+    for (unsigned i = 0; i < sizeof boot / sizeof boot[0]; i++) {
+        CHECK(!(pn_r16(&cpu, 0xCC005004u) & 0x8000) || i == 9);  /* nada antes del final */
+        pn_w16(&cpu, 0xCC005000u, (u16)(boot[i] >> 16));
+        pn_w16(&cpu, 0xCC005002u, (u16)boot[i]);
+        CHECK(!(pn_r16(&cpu, 0xCC005000u) & 0x8000));           /* el DSP lo leyó */
+    }
+    CHECK(pn_r16(&cpu, 0xCC005004u) == 0xDCD1 && pn_r16(&cpu, 0xCC005006u) == 0x0000);
+    CHECK((pn_r16(&cpu, 0xCC00500Au) & 0x80) && (pn_r32(&cpu, 0xCC003000u) & PI_INT_DSP));
+    pn_w16(&cpu, 0xCC00500Au, pn_r16(&cpu, 0xCC00500Au));      /* reconocer DSPINT */
+    CHECK(!(pn_r16(&cpu, 0xCC00500Au) & 0x80));
+    pn_w32(&cpu, 0xCC005000u, 0xBABE0040u);                    /* lista de 0x40 bytes */
+    pn_w32(&cpu, 0xCC005000u, 0x00500000u);                    /* en 0x00500000 */
+    CHECK(pn_r16(&cpu, 0xCC005004u) == 0xDCD1 && pn_r16(&cpu, 0xCC005006u) == 0x0002);
+    pn_w32(&cpu, 0xCC005000u, 0xCDD10000u);
+    CHECK(pn_r16(&cpu, 0xCC005004u) == 0xDCD1 && pn_r16(&cpu, 0xCC005006u) == 0x0001);
     pn_mem_shutdown();
 
     /* ---------------- GameCube ---------------- */
@@ -202,6 +228,6 @@ int main(void) {
     pn_mem_shutdown();
 
     if (failures) return 1;
-    puts("hardware: ARAM/DSP al arrancar, AI/IPC en Wii, DMA desde MEM2, VI DI1, timebase y errores de disco OK");
+    puts("hardware: ARAM/DSP al arrancar, tareas del DSP y AX, AI/IPC en Wii, DMA desde MEM2, VI DI1, timebase y errores de disco OK");
     return 0;
 }

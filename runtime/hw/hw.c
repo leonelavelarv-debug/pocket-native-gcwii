@@ -339,6 +339,65 @@ static void aram_dma(void) {
     if (cr & 0x40) hw_raise(PI_INT_DSP);
 }
 
+/* ---- DSP: arranque de tareas y ucode AX, sin mezcla ------------------------------
+ * El gestor de tareas del SDK (DSPAddTask) arranca un microcódigo con el
+ * protocolo del ROM del DSP: correos 0x80F3xxxx + valor, el último 0xD001 con
+ * el vector de inicio. El ucode responde DSP_INIT (0xDCD10000) con
+ * interrupción y AXInit (__AXOutInitDSP) espera a esa llamada. Sin esto
+ * Skyward Sword giraba para siempre en __AXOutInitDSP. Después, en cada cuadro
+ * de audio el SDK manda 0xBABExxxx (tamaño) y la dirección de la lista de
+ * órdenes; el ucode contesta DSP_YIELD y luego DSP_RESUME a 0xCDD10000.
+ * Mismo protocolo que la HLE de Dolphin (ROMUCode/AXUCode). La lista no se
+ * ejecuta todavía: silencio. */
+enum { DSPS_ROM, DSPS_AX_SIZE, DSPS_AX_ADDR, DSPS_AX_TASK };
+static int dsp_state;
+static uint32_t dsp_rom_param;
+static uint64_t dsp_cmdlists;
+
+uint64_t hw_dsp_lists(void) { return dsp_cmdlists; }
+
+static void dsp_send_irq(uint32_t m) {
+    dsp_send(m);
+    uint16_t cr = (uint16_t)(rd16(B_DSP, 0x0A) | 0x80); /* DSPINT */
+    wr16(B_DSP, 0x0A, cr);
+    if (cr & 0x100) hw_raise(PI_INT_DSP);
+}
+
+static void dsp_task_mail(uint32_t m) {
+    m = 0xCDD10000u | (m & 0xFFFFu); /* Dolphin también fuerza el prefijo */
+    switch (m) {
+    case 0xCDD10000u: dsp_send_irq(0xDCD10001u); dsp_state = DSPS_AX_SIZE; break; /* resume */
+    case 0xCDD10001u: case 0xCDD10002u: dsp_state = DSPS_ROM; dsp_rom_param = 0; break; /* otro ucode / reset */
+    default: dsp_state = DSPS_AX_SIZE; break; /* continue */
+    }
+}
+
+static void dsp_cpu_mail(uint32_t m) {
+    switch (dsp_state) {
+    case DSPS_ROM:
+        if (!dsp_rom_param) {
+            if ((m & 0xFFFF0000u) == 0x80F30000u) dsp_rom_param = m & 0xFFFFu;
+        } else {
+            uint32_t p = dsp_rom_param;
+            dsp_rom_param = 0;
+            if (p == 0xD001u) { dsp_state = DSPS_AX_SIZE; dsp_send_irq(0xDCD10000u); } /* DSP_INIT */
+        }
+        break;
+    case DSPS_AX_SIZE:
+        if ((m & 0xFFFF0000u) == 0xBABE0000u) dsp_state = DSPS_AX_ADDR;
+        else dsp_task_mail(m);
+        break;
+    case DSPS_AX_ADDR:
+        dsp_cmdlists++;
+        dsp_state = DSPS_AX_TASK;
+        dsp_send_irq(0xDCD10002u); /* DSP_YIELD: lista terminada */
+        break;
+    default:
+        dsp_task_mail(m);
+        break;
+    }
+}
+
 static void (*audio_sink)(const int16_t* be_stereo, unsigned frames, unsigned rate);
 void hw_set_audio_sink(void (*sink)(const int16_t*, unsigned, unsigned)) { audio_sink = sink; }
 
@@ -516,6 +575,8 @@ void pn_mmio_write(uint32_t ea, uint32_t v, unsigned size) {
             if (cr & 1) { /* reset: el ROM del DSP saluda al salir del reset */
                 cr &= (uint16_t)~1;
                 dsp_mail_count = 0;
+                dsp_state = DSPS_ROM;
+                dsp_rom_param = 0;
                 dsp_send(0x8071FEEDu);
             }
             /* Al quitar HALT corre el código de arranque que el SO copió (el
@@ -527,6 +588,7 @@ void pn_mmio_write(uint32_t ea, uint32_t v, unsigned size) {
         }
         if (aligned == 0x34 && (rd16(B_DSP, 0x36) & 0x8000u) && !next_ai) ai_dma_start();
         if (off <= 0x2A && off + size >= 0x2C) aram_dma(); /* se dispara al escribir la cuenta baja */
+        if (off <= 0x02 && off + size >= 0x04) dsp_cpu_mail(rd32(B_DSP, 0x00)); /* correo al DSP completo */
         break;
     case B_EXI:
         if ((aligned % 0x14) == 0x0C && (now & 1u)) { /* transferencia: sin dispositivos, lista ya */
@@ -562,6 +624,10 @@ void hw_init(const PnHwConfig* c, CPUState* ctx) {
     vi_frame_start = 0;
     vi_fired = 0;
     next_ai = 0;
+    dsp_mail_head = dsp_mail_count = 0;
+    dsp_state = DSPS_ROM;
+    dsp_rom_param = 0;
+    dsp_cmdlists = 0;
     memset(spr_store, 0, sizeof spr_store);
     last_slice = 0;
     dec_armed = 0;

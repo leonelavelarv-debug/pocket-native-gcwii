@@ -482,6 +482,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "caché: dcbst %llu, dcbf %llu, dcbi %llu, icbi %llu\n", (unsigned long long)pn_cacheop_stats.dcbst,
             (unsigned long long)pn_cacheop_stats.dcbf, (unsigned long long)pn_cacheop_stats.dcbi,
             (unsigned long long)pn_cacheop_stats.icbi);
+    fprintf(stderr, "dsp: %llu listas de audio AX\n", (unsigned long long)hw_dsp_lists());
     fprintf(stderr, "gather pipe: sync %llu, mmio %llu, latencia %llu, entregas %llu\n",
             (unsigned long long)pn_gp_stats.sync, (unsigned long long)pn_gp_stats.mmio,
             (unsigned long long)pn_gp_stats.latency, (unsigned long long)pn_gp_stats.flushes);
