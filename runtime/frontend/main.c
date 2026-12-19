@@ -264,6 +264,25 @@ static int cpu_thread(void* arg) {
     return 0;
 }
 
+/* Quién llamó: la cadena de marcos de la pila (EABI: [r1] = marco anterior,
+ * [marco+4] = LR guardado). pc/r1 se leen desde otro hilo: es una pista. */
+static void print_stack(void) {
+    char trace[256];
+    int at = snprintf(trace, sizeof trace, "pila: lr %08X", (unsigned)*(volatile u32*)&cpu.lr);
+    u32 sp = *(volatile u32*)&cpu.gpr[1];
+    for (int i = 0; i < 12 && at < (int)sizeof trace - 12; i++) {
+        if ((sp & 0xF0000003u) != 0x80000000u || (sp & 0x0FFFFFFFu) >= 0x01800000u) break;
+        const u8* f = pn_host(sp);
+        u32 next = ((u32)f[0] << 24) | ((u32)f[1] << 16) | ((u32)f[2] << 8) | f[3];
+        if (next <= sp || (next & 0xF0000003u) != 0x80000000u || (next & 0x0FFFFFFFu) >= 0x01800000u) break;
+        const u8* l = pn_host(next + 4);
+        u32 lr = ((u32)l[0] << 24) | ((u32)l[1] << 16) | ((u32)l[2] << 8) | l[3];
+        at += snprintf(trace + at, sizeof trace - (size_t)at, " <- %08X", (unsigned)lr);
+        sp = next;
+    }
+    fprintf(stderr, "%s\n", trace);
+}
+
 /* Latido en log.txt (cada 5 s; pasados 2 min, cada 30 s). Si el juego se
  * queda en negro o lo cierra la tecla de salida, dice dónde estaba el CPU y
  * si avanzaba. pc/lr se leen desde otro hilo: solo como pista. */
@@ -283,6 +302,12 @@ static void heartbeat(void) {
             atomic_load_explicit(&vi_count, memory_order_relaxed), (unsigned long long)(fifo_bytes >> 10),
             pn_gpu_stats.frames, pn_gpu_stats.efb_copies);
     last_disp = d;
+    /* sin ningún cuadro todavía: a los 15 y 45 s, dónde gira el juego aunque
+     * el pc cambie (un bucle que espera algo del hardware) */
+    if (!pn_gpu_stats.frames && (secs == 15u || secs == 45u)) {
+        fprintf(stderr, "sin cuadros a los %us: pc %08X | ", secs, (unsigned)*(volatile u32*)&cpu.pc);
+        print_stack();
+    }
     /* OSFatal del SDK: copia su mensaje al principio de la arena (0x81400000),
      * dibuja en el XFB con la fuente de la IPL y termina en PPCHalt. Aquí no se
      * ve (sin copias del EFB no hay cuadro), así que va al log: es la razón
@@ -309,22 +334,7 @@ static void heartbeat(void) {
             fprintf(stderr, "el juego se detuvo con un mensaje (OSFatal): \"%s\"\n", text);
         else
             fprintf(stderr, "el juego está detenido en %08X sin cuadros (sin mensaje de OSFatal legible)\n", pc);
-        /* Quién llamó: la cadena de marcos de la pila (EABI: [r1] = marco
-         * anterior, [marco+4] = LR guardado). */
-        char trace[256];
-        int at = snprintf(trace, sizeof trace, "pila: lr %08X", (unsigned)*(volatile u32*)&cpu.lr);
-        u32 sp = *(volatile u32*)&cpu.gpr[1];
-        for (int i = 0; i < 12 && at < (int)sizeof trace - 12; i++) {
-            if ((sp & 0xF0000003u) != 0x80000000u || (sp & 0x0FFFFFFFu) >= 0x01800000u) break;
-            const u8* f = pn_host(sp);
-            u32 next = ((u32)f[0] << 24) | ((u32)f[1] << 16) | ((u32)f[2] << 8) | f[3];
-            if (next <= sp || (next & 0xF0000003u) != 0x80000000u || (next & 0x0FFFFFFFu) >= 0x01800000u) break;
-            const u8* l = pn_host(next + 4);
-            u32 lr = ((u32)l[0] << 24) | ((u32)l[1] << 16) | ((u32)l[2] << 8) | l[3];
-            at += snprintf(trace + at, sizeof trace - (size_t)at, " <- %08X", (unsigned)lr);
-            sp = next;
-        }
-        fprintf(stderr, "%s\n", trace);
+        print_stack();
     }
 }
 

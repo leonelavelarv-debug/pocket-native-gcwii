@@ -369,10 +369,39 @@ int main(void) {
     ios_hw_write(0x04, 0x32, 4);
     ios_tick();
     CHECK(!(ios_hw_read(0x04, 4) & 4));
+    ios_hw_write(0x04, 0x08, 4); /* esa queda retenida: soltar el turno */
+
+    /* Bluetooth: la orden HCI Reset por mensaje de control recibe su
+     * "Command Complete" en la petición de interrupción que esperaba. Antes
+     * nada respondía y la pila del SDK (BTA_DmIsDeviceUp) nunca arrancaba. */
+    const uint32_t IREQ = 0x10107000u, IVEC = 0x10107100u, EVBUF = 0x10107200u;
+    memset(pn_host(IREQ), 0, 0x40);
+    W(IVEC, 0x10107180u); W(IVEC + 4, 1); W(IVEC + 8, 0x10107184u); W(IVEC + 12, 2);
+    W(IVEC + 16, EVBUF); W(IVEC + 20, 64);
+    W(IREQ, 7); W(IREQ + 8, (uint32_t)bt); W(IREQ + 0x0C, 2); W(IREQ + 0x10, 2); W(IREQ + 0x14, 1);
+    W(IREQ + 0x18, IVEC);
+    ios_hw_write(0x00, IREQ, 4);
+    ios_hw_write(0x04, 0x31, 4);
+    ios_hw_write(0x04, 0x32, 4);
+    ios_tick();
+    CHECK(!(ios_hw_read(0x04, 4) & 4));                 /* sin eventos: espera */
+    const uint32_t CVEC = 0x10107300u, CMD = 0x10107400u;
+    for (int i = 0; i < 6; i++) { W(CVEC + 8 * i, 0x10107380u + 4 * i); W(CVEC + 8 * i + 4, i < 2 || i == 5 ? 1 : 2); }
+    W(CVEC + 48, CMD); W(CVEC + 52, 3);
+    pn_host(CMD)[0] = 0x03; pn_host(CMD)[1] = 0x0C; pn_host(CMD)[2] = 0; /* HCI Reset */
+    memset(pn_host(REQ), 0, 0x40);
+    W(REQ, 7); W(REQ + 8, (uint32_t)bt); W(REQ + 0x0C, 0); W(REQ + 0x10, 6); W(REQ + 0x14, 1); W(REQ + 0x18, CVEC);
+    CHECK(ipc() == 3);
+    ios_tick();
+    CHECK(ios_hw_read(0x04, 4) & 4);
+    CHECK(ios_hw_read(0x08, 4) == IREQ && R(IREQ + 4) == 6);
+    const uint8_t want[] = {0x0E, 4, 1, 0x03, 0x0C, 0};
+    CHECK(memcmp(pn_host(EVBUF), want, sizeof want) == 0);
+    ios_hw_write(0x04, 0x34 | 8, 4);
 
     test_recovery();
     pn_mem_shutdown();
     if (failures) return 1;
-    puts("IOS HLE: IPC, /dev/di, NAND, SYSCONF, /dev/es OK");
+    puts("IOS HLE: IPC, /dev/di, NAND, SYSCONF, /dev/es, HCI Bluetooth OK");
     return 0;
 }

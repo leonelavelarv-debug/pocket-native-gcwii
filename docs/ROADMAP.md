@@ -21,6 +21,12 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.20: controlador HCI mínimo en /dev/usb/oh1/57e/305. SOUP01 pasó el vídeo de MotionPlus y
+  se quedó girando en BTA_DmIsDeviceUp: la pila Bluetooth del SDK espera respuesta a cada orden
+  HCI (Reset, Read Buffer Size, Read BD_ADDR...). Cada orden recibe su Command Complete (o
+  Command Status) por la petición de interrupción, con valores como los de Dolphin; sin mandos
+  Bluetooth (la entrada va por KPAD). El latido muestra la pila a los 15 y 45 s si no hay cuadros.
+  Prueba en ios
 - [x] 0.2.19: SYSCONF bien formado. Los arreglos llevaban un byte nulo de más y el SDK
   (ParseConfBuf) exige que cada entrada empiece donde acaba la anterior: rechazaba el archivo
   entero y SCGetMplsMoviePlay daba falso aunque MPLS.MOVIE estuviera (0.2.18 no cambió nada).

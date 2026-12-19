@@ -62,11 +62,18 @@ static void ipc_interrupt(void) { irq_flag |= IRQ_IPC; update_irq(); }
 int ios_irq_pending(void) { return (irq_flag & irq_mask & IRQ_IPC) != 0; }
 
 /* ---- descriptores -------------------------------------------------------------- */
-enum { D_FREE, D_DI, D_FS, D_ES, D_STM_IMM, D_STM_EVT, D_NULL_HOLD, D_FILE };
+enum { D_FREE, D_DI, D_FS, D_ES, D_STM_IMM, D_STM_EVT, D_NULL_HOLD, D_FILE, D_BT };
 typedef struct Fd {
     int kind; FILE* f; char host[1200]; long size; int written, error, stale;
     int bad; uint32_t bad_from, bad_to, covered; /* tramo fallido pendiente y cuánto se rehízo */
 } Fd;
+
+/* estado del Bluetooth (ver "Bluetooth: un controlador HCI mínimo") */
+#define BT_EVQ 32
+static uint8_t bt_ev[BT_EVQ][260];
+static unsigned bt_ev_len[BT_EVQ], bt_ev_head, bt_ev_count;
+static uint32_t bt_intr[8];
+static unsigned bt_intr_count;
 
 /* Archivos con escrituras fallidas (SD llena, E/S).
  * Un juego guarda en un temporal y luego lo renombra sobre la partida: si el
@@ -317,6 +324,7 @@ void ios_init(const char* nand_dir, const char* id, int language) {
     reply_in_flight = 0;
     memset(hw_regs, 0, sizeof hw_regs);
     hw_regs[0x194 / 4] = 0xFFFFFFFFu; /* HW_RESETS: nada en reset */
+    bt_ev_head = bt_ev_count = bt_intr_count = 0;
     make_default_nand();
 }
 
@@ -510,6 +518,115 @@ static int es_ioctlv(uint32_t cmd, unsigned nin, unsigned nio, uint32_t vec) {
     }
 }
 
+/* ---- Bluetooth: un controlador HCI mínimo ----------------------------------------------
+ * La pila Bluetooth del SDK (BTE/WUD) arranca el módulo con órdenes HCI por
+ * /dev/usb/oh1/57e/305 (USB: ioctlv 0 = mensaje de control con la orden,
+ * 2 = interrupción, por donde vuelven los eventos, 1 = datos ACL) y no da
+ * el dispositivo por listo (BTA_DmIsDeviceUp) hasta recibir respuesta a cada
+ * una. Antes nada respondía: Skyward Sword se quedaba esperando a WPAD para
+ * siempre. Aquí cada orden recibe su "Command Complete" (o "Command Status"
+ * si es asíncrona) con valores como los de Dolphin; no hay mandos
+ * conectados por Bluetooth: la entrada del juego va por KPAD (ganchos). */
+static void queue_reply(uint32_t a);
+
+static void bt_push(const uint8_t* ev, unsigned len) {
+    if (bt_ev_count >= BT_EVQ || len > sizeof bt_ev[0]) return;
+    unsigned i = (bt_ev_head + bt_ev_count++) % BT_EVQ;
+    memcpy(bt_ev[i], ev, len);
+    bt_ev_len[i] = len;
+}
+
+/* entrega eventos a las peticiones de interrupción que esperan */
+static void bt_flush(void) {
+    while (bt_ev_count && bt_intr_count) {
+        uint32_t a = bt_intr[0];
+        memmove(bt_intr, bt_intr + 1, --bt_intr_count * sizeof bt_intr[0]);
+        uint32_t vec = R32(a + 0x18), nin = R32(a + 0x10);
+        uint32_t buf = R32(vec + 8 * nin), cap = R32(vec + 8 * nin + 4);
+        unsigned i = bt_ev_head;
+        unsigned n = bt_ev_len[i] < cap ? bt_ev_len[i] : cap;
+        if (buf) memcpy(pn_host(buf), bt_ev[i], n);
+        bt_ev_head = (bt_ev_head + 1) % BT_EVQ;
+        bt_ev_count--;
+        W32(a + 4, n);
+        W32(a + 8, 7);
+        W32(a + 0, 8);
+        queue_reply(a);
+    }
+}
+
+static void bt_command_complete(uint16_t op, const uint8_t* params, unsigned n) {
+    uint8_t ev[260] = {0x0E, (uint8_t)(3 + n), 1, (uint8_t)op, (uint8_t)(op >> 8)};
+    if (n > sizeof ev - 5) n = sizeof ev - 5;
+    memcpy(ev + 5, params, n);
+    bt_push(ev, 5 + n);
+}
+
+static void bt_hci_command(const uint8_t* cmd, unsigned len) {
+    if (len < 3) return;
+    uint16_t op = (uint16_t)(cmd[0] | (cmd[1] << 8));
+    uint8_t p[260] = {0}; /* p[0] = estado 0: éxito */
+    unsigned n = 1;
+    switch (op) {
+    case 0x1001: { /* Read Local Version Information */
+        const uint8_t v[] = {0, 0x03, 0x40, 0x0A, 0x03, 0x0F, 0x00, 0x09, 0x41};
+        memcpy(p, v, sizeof v); n = sizeof v; break;
+    }
+    case 0x1003: { /* Read Local Supported Features */
+        const uint8_t v[] = {0, 0xFF, 0xFF, 0x8D, 0xFE, 0x9B, 0xF9, 0x00, 0x80};
+        memcpy(p, v, sizeof v); n = sizeof v; break;
+    }
+    case 0x1005: { /* Read Buffer Size: ACL 339 bytes x 10, SCO 64 x 0 */
+        const uint8_t v[] = {0, 0x53, 0x01, 64, 10, 0, 0, 0};
+        memcpy(p, v, sizeof v); n = sizeof v; break;
+    }
+    case 0x1009: { /* Read BD_ADDR */
+        const uint8_t v[] = {0, 0x11, 0x02, 0x19, 0x79, 0x00, 0xFF};
+        memcpy(p, v, sizeof v); n = sizeof v; break;
+    }
+    case 0x0C14: /* Read Local Name */
+        memcpy(p + 1, "Wii", 4); n = 1 + 248; break;
+    case 0x0C0D: /* Read Stored Link Key: máximo y leídas */
+        p[1] = 0xFF; n = 5; break;
+    case 0x0C12: n = 3; break;          /* Delete Stored Link Key: borradas */
+    case 0x0C11: n = 2; break;          /* Write Stored Link Key: escritas */
+    case 0x0C19: case 0x0C1B: case 0x0C1D: case 0x0C23: case 0x0C45: case 0x0C46: case 0x0C47:
+        n = 2; break;                   /* lecturas de un byte */
+    case 0x0C25: case 0x0C2D: n = 3; break;
+    default: break;
+    }
+    if ((op >> 10) == 0x01 && op != 0x0402) {
+        /* orden de enlace (OGF 1): "Command Status" y, si es una búsqueda,
+         * "Inquiry Complete" sin ningún dispositivo */
+        uint8_t st[] = {0x0F, 4, 0, 1, (uint8_t)op, (uint8_t)(op >> 8)};
+        bt_push(st, sizeof st);
+        if (op == 0x0401) { uint8_t done[] = {0x01, 1, 0}; bt_push(done, sizeof done); }
+    } else {
+        bt_command_complete(op, p, n);
+    }
+}
+
+static int32_t bt_ioctlv(uint32_t a, uint32_t ic, uint32_t nin, uint32_t nio, uint32_t vec) {
+    if (ic == 0 && nin >= 5 && nio >= 1) { /* mensaje de control: una orden HCI */
+        uint32_t buf = R32(vec + 8 * nin), len = R32(vec + 8 * nin + 4);
+        if (buf && len) {
+            uint8_t cmd[260];
+            unsigned k = len < sizeof cmd ? len : sizeof cmd;
+            memcpy(cmd, pn_host(buf), k);
+            bt_hci_command(cmd, k);
+        }
+        /* el evento sale en el siguiente tick, después de esta respuesta,
+         * como en la consola (primero termina la transferencia USB) */
+        return (int32_t)len;
+    }
+    if (ic == 2 && nio >= 1) { /* interrupción: espera el siguiente evento */
+        if (bt_intr_count < 8) bt_intr[bt_intr_count++] = a;
+        bt_flush();
+        return INT32_MIN;      /* respondida aparte (bt_flush) */
+    }
+    return INT32_MIN;          /* ACL: sin dispositivos, nunca llega nada */
+}
+
 /* ---- una petición -------------------------------------------------------------------- */
 static int open_device(const char* path, uint32_t mode) {
     if (!strcmp(path, "/dev/di")) return new_fd(D_DI);
@@ -517,7 +634,8 @@ static int open_device(const char* path, uint32_t mode) {
     if (!strcmp(path, "/dev/es")) return new_fd(D_ES);
     if (!strcmp(path, "/dev/stm/immediate")) return new_fd(D_STM_IMM);
     if (!strcmp(path, "/dev/stm/eventhook")) return new_fd(D_STM_EVT);
-    if (!strncmp(path, "/dev/usb/oh1", 12)) return new_fd(D_NULL_HOLD); /* Bluetooth: nunca responde */
+    if (!strcmp(path, "/dev/usb/oh1/57e/305")) return new_fd(D_BT); /* el módulo Bluetooth */
+    if (!strncmp(path, "/dev/usb/oh1", 12)) return new_fd(D_NULL_HOLD);
     if (!strncmp(path, "/dev/", 5)) return -6; /* red, SD, teclado...: no existen */
     /* archivo de la NAND */
     char host[1200];
@@ -544,14 +662,14 @@ static unsigned trace_left = 160;
 static int handle(uint32_t a) {
     uint32_t cmd = R32(a), fdn = R32(a + 8);
     char what[160] = "";
-    static const char* kinds[] = {"libre", "di", "fs", "es", "stm/imm", "stm/evt", "retenido", "archivo"};
+    static const char* kinds[] = {"libre", "di", "fs", "es", "stm/imm", "stm/evt", "retenido", "archivo", "bt"};
     if (trace_left) {
         if (cmd == 1) {
             char path[128];
             guest_str(R32(a + 0x0C), path, sizeof path);
             snprintf(what, sizeof what, "open %s", path);
         } else {
-            const char* k = fdn < 32 && fds[fdn].kind < 8 ? kinds[fds[fdn].kind] : "?";
+            const char* k = fdn < 32 && fds[fdn].kind < 9 ? kinds[fds[fdn].kind] : "?";
             if (cmd == 6 || cmd == 7)
                 snprintf(what, sizeof what, "%s %s 0x%X", cmd == 6 ? "ioctl" : "ioctlv", k, (unsigned)R32(a + 0x0C));
             else
@@ -699,6 +817,12 @@ static int handle_req(uint32_t a) {
             } else result = 1;
             break;
         case D_NULL_HOLD: return 0;
+        case D_BT: {
+            int32_t r = bt_ioctlv(a, ic, nin, nio, vec);
+            if (r == INT32_MIN) return 0; /* retenida (o ya respondida en la cola) */
+            result = r;
+            break;
+        }
         default: result = 0; break;
         }
         break;
@@ -716,6 +840,7 @@ static void queue_reply(uint32_t a) {
 }
 
 int ios_tick(void) {
+    bt_flush();
     if (!reply_in_flight && q_count && !(ctrl & Y1)) {
         armmsg = replies[q_head];
         q_head = (q_head + 1) % QCAP;
