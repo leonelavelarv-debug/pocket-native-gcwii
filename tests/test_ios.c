@@ -299,6 +299,21 @@ int main(void) {
         CHECK(memcmp(b, "SCv0", 4) == 0 && memcmp(b + 0x3FFC, "SCed", 4) == 0);
         unsigned first = (b[6] << 8) | b[7];
         CHECK(b[first] == ((3 << 5) | 6) && memcmp(b + first + 1, "IPL.LNG", 7) == 0 && b[first + 8] == 4);
+        /* Recorrido del SDK (ParseConfBuf/UnpackItem del SDK decompilado):
+         * cada entrada empieza donde acaba la anterior. Antes había un byte
+         * nulo de más tras cada arreglo y el SDK rechazaba el archivo. */
+        unsigned n = (b[4] << 8) | b[5], off = 6 + 2 * (n + 1), bad = 0;
+        for (unsigned i = 0; i < n; i++) {
+            unsigned want = (b[6 + 2 * i] << 8) | b[7 + 2 * i];
+            if (want != off) { bad++; break; }
+            unsigned type = b[off] & 0xE0, nl = (b[off] & 0x1F) + 1, d = off + 1 + nl, item;
+            if (type == 0x20) item = 2 + ((b[d] << 8) | b[d + 1]) + 1;      /* grande */
+            else if (type == 0x40) item = 1 + b[d] + 1;                      /* chico */
+            else item = type == 0x80 ? 2 : type == 0xA0 ? 4 : type == 0xC0 ? 8 : 1;
+            off = d + item;
+        }
+        CHECK(!bad && (unsigned)((b[6 + 2 * n] << 8) | b[7 + 2 * n]) == off);
+        CHECK(ios_sysconf_valid(b, sizeof b));
         /* MPLS.MOVIE = 1 (bool): si no, Skyward Sword lanza el vídeo de MotionPlus */
         const uint8_t* m = memmem(b, sizeof b, "MPLS.MOVIE", 10);
         CHECK(m && m[-1] == ((7 << 5) | 9) && m[10] == 1);
@@ -315,6 +330,19 @@ int main(void) {
         CHECK(sc && fread(b, 1, sizeof b, sc) == sizeof b);
         if (sc) fclose(sc);
         CHECK(memmem(b, sizeof b, "MPLS.MOVIE", 10) != NULL);
+        /* y uno con MPLS.MOVIE pero mal formado (0.2.18) también */
+        uint8_t bad18[0x4000];
+        memcpy(bad18, b, sizeof bad18);
+        unsigned first = (bad18[6] << 8) | bad18[7];
+        bad18[6] = (uint8_t)((first + 1) >> 8); bad18[7] = (uint8_t)(first + 1);
+        CHECK(!ios_sysconf_valid(bad18, sizeof bad18));
+        sc = fopen("/tmp/pn_nand/shared2/sys/SYSCONF", "wb");
+        if (sc) { fwrite(bad18, 1, sizeof bad18, sc); fclose(sc); }
+        ios_init("/tmp/pn_nand", "SOUP01", 4);
+        sc = fopen("/tmp/pn_nand/shared2/sys/SYSCONF", "rb");
+        CHECK(sc && fread(b, 1, sizeof b, sc) == sizeof b);
+        if (sc) fclose(sc);
+        CHECK(ios_sysconf_valid(b, sizeof b));
     }
 
     /* /dev/es: GetTitleID por ioctlv */

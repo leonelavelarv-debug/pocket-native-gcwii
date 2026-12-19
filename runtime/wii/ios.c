@@ -217,10 +217,14 @@ unsigned ios_build_sysconf(uint8_t* out, int language) {
         memcpy(out + pos, it->name, nl);
         pos += nl;
         switch (it->type) {
+        /* arreglos: longitud - 1 y los datos, sin byte nulo detrás (el SDK,
+         * SCInit/ParseConfBuf, comprueba que cada entrada empiece justo donde
+         * acaba la anterior; con el nulo de más rechazaba el archivo entero y
+         * el juego veía todos los ajustes por defecto) */
         case 1: out[pos++] = (uint8_t)((it->len - 1) >> 8); out[pos++] = (uint8_t)(it->len - 1);
             if (!strcmp(it->name, "IPL.SADR")) out[pos] = 110; /* España */
-            pos += it->len; out[pos++] = 0; break;
-        case 2: out[pos++] = (uint8_t)(it->len - 1); pos += it->len; out[pos++] = 0; break;
+            pos += it->len; break;
+        case 2: out[pos++] = (uint8_t)(it->len - 1); pos += it->len; break;
         case 3: case 7: out[pos++] = (uint8_t)it->value; break;
         case 4: out[pos++] = (uint8_t)(it->value >> 8); out[pos++] = (uint8_t)it->value; break;
         default: for (int s = 24; s >= 0; s -= 8) out[pos++] = (uint8_t)(it->value >> s); break;
@@ -229,6 +233,30 @@ unsigned ios_build_sysconf(uint8_t* out, int language) {
     out[6 + 2 * n] = (uint8_t)(pos >> 8); out[7 + 2 * n] = (uint8_t)pos;
     memcpy(out + 0x3FFC, "SCed", 4);
     return 0x4000;
+}
+
+/* El mismo recorrido que hace el SDK al leer SYSCONF: tabla de
+ * desplazamientos y entradas seguidas, sin huecos. 1 si lo aceptaría. */
+int ios_sysconf_valid(const uint8_t* b, size_t size) {
+    if (size != 0x4000 || memcmp(b, "SCv0", 4) || memcmp(b + 0x3FFC, "SCed", 4)) return 0;
+    unsigned n = (b[4] << 8) | b[5], off = 6 + 2 * (n + 1);
+    for (unsigned i = 0; i <= n; i++) {
+        unsigned want = (b[6 + 2 * i] << 8) | b[7 + 2 * i];
+        if (want != off || off >= size) return 0;
+        if (i == n) break;
+        unsigned type = b[off] >> 5, nl = (b[off] & 31u) + 1u, d = off + 1 + nl, len;
+        switch (type) {
+        case 3: case 7: len = 1; break;
+        case 4: len = 2; break;
+        case 5: len = 4; break;
+        case 6: len = 8; break;
+        case 2: len = 1 + b[d] + 1u; break;
+        case 1: len = 2 + ((b[d] << 8) | b[d + 1]) + 1u; break;
+        default: return 0;
+        }
+        off = d + len;
+    }
+    return 1;
 }
 
 static void write_if_missing(const char* guest, const void* data, size_t size) {
@@ -245,8 +273,8 @@ static void make_default_nand(void) {
     static uint8_t sc[0x4000];
     ios_build_sysconf(sc, lang);
     write_if_missing("/shared2/sys/SYSCONF", sc, sizeof sc);
-    /* Un SYSCONF de una versión anterior (sin MPLS.MOVIE) se rehace: lo
-     * escribe el runtime, no la consola, y el juego no lo modifica. */
+    /* Un SYSCONF de una versión anterior (mal formado o sin MPLS.MOVIE) se
+     * rehace: lo escribió el runtime, no una consola. */
     char host[1200];
     if (!nand_path("/shared2/sys/SYSCONF", host, sizeof host)) {
         FILE* f = fopen(host, "rb");
@@ -254,7 +282,7 @@ static void make_default_nand(void) {
             static uint8_t old[0x4000];
             size_t n = fread(old, 1, sizeof old, f);
             fclose(f);
-            if (n == sizeof old && !memmem(old, n, "MPLS.MOVIE", 10)) {
+            if (!ios_sysconf_valid(old, n) || !memmem(old, n, "MPLS.MOVIE", 10)) {
                 f = fopen(host, "wb");
                 if (f) { fwrite(sc, 1, sizeof sc, f); fclose(f); }
             }

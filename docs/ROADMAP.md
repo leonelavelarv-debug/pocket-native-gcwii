@@ -21,6 +21,10 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.19: SYSCONF bien formado. Los arreglos llevaban un byte nulo de más y el SDK
+  (ParseConfBuf) exige que cada entrada empiece donde acaba la anterior: rechazaba el archivo
+  entero y SCGetMplsMoviePlay daba falso aunque MPLS.MOVIE estuviera (0.2.18 no cambió nada).
+  ios_sysconf_valid hace el mismo recorrido; un SYSCONF que no lo pase se rehace. Prueba en ios
 - [x] 0.2.18: SYSCONF con MPLS.MOVIE = 1 (bool). La pila mostró dPad::create -> Mpls::tryLaunchMovie
   -> OSExecl("/sys/mpls_movie/player.dol") -> __OSReturnToMenuForError -> __OSHotReset: sin esa
   entrada el juego cree que nunca se vio el vídeo de MotionPlus y lo lanza. Los SYSCONF de

@@ -3,6 +3,7 @@
 #ifndef PN_IOS_H
 #define PN_IOS_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -21,6 +22,7 @@ int ios_tick(void);
 int ios_irq_pending(void);
 
 /* Para las pruebas: crea el SYSCONF por defecto en memoria. */
+int ios_sysconf_valid(const uint8_t* b, size_t size); /* lo aceptaría el SDK */
 unsigned ios_build_sysconf(uint8_t* out /* 0x4000 */, int language);
 
 #ifdef __cplusplus
