@@ -107,6 +107,24 @@ static uint64_t next_frame_ns;
 static double frame_ns = 1e9 / 59.94;
 static atomic_uint vi_count;
 static uint64_t fifo_bytes;
+/* ---- perfil para el latido ------------------------------------------------------------
+ * Dónde se va el tiempo: el hilo del CPU durmiendo (va sobrado), la GPU
+ * analizando y dibujando, el intercambio de búferes, y las direcciones del
+ * juego donde más a menudo está el CPU (muestras desde el hilo de la GPU). */
+static volatile uint64_t prof_sleep_ns;
+static uint64_t prof_gpu_ns, prof_swap_ns;
+#define PROF_SLOTS 512u
+static struct { uint32_t pc, n; } prof_pc[PROF_SLOTS];
+static unsigned prof_samples;
+static void prof_sample(uint32_t pc) {
+    unsigned k = (pc >> 2) * 2654435761u >> 23, i;
+    for (i = 0; i < 16; i++, k = (k + 1) & (PROF_SLOTS - 1)) {
+        if (prof_pc[k].pc == pc) { prof_pc[k].n++; break; }
+        if (!prof_pc[k].pc) { prof_pc[k].pc = pc; prof_pc[k].n = 1; break; }
+    }
+    prof_samples++;
+}
+
 static void vi_frame(void) {
     atomic_fetch_add_explicit(&vi_count, 1u, memory_order_relaxed);
     /* el CPU invitado no debe ir más rápido que la consola real */
@@ -116,6 +134,7 @@ static void vi_frame(void) {
     if (next_frame_ns > now) {
         struct timespec ts = {0, (long)(next_frame_ns - now)};
         nanosleep(&ts, NULL);
+        prof_sleep_ns += now_ns() - now;
     }
     /* la GPU solo presenta en copias a XFB; avisar que hay cuadro nuevo */
     SDL_CondSignal(ring_cond);
@@ -332,6 +351,29 @@ static void heartbeat(void) {
             atomic_load_explicit(&vi_count, memory_order_relaxed), (unsigned long long)(fifo_bytes >> 10),
             pn_gpu_stats.frames, pn_gpu_stats.efb_copies, (unsigned long long)pn_idle_skips);
     last_disp = d;
+    {
+        static uint64_t t_last;
+        uint64_t span = t_last ? t - t_last : 5000000000ull;
+        t_last = t;
+        char top[400];
+        int at = 0;
+        for (int k = 0; k < 8; k++) {
+            unsigned best = 0, bi = 0;
+            for (unsigned i = 0; i < PROF_SLOTS; i++)
+                if (prof_pc[i].n > best) { best = prof_pc[i].n; bi = i; }
+            if (!best) break;
+            at += snprintf(top + at, sizeof top - (size_t)at, " %08X:%u%%", (unsigned)prof_pc[bi].pc,
+                           prof_samples ? best * 100u / prof_samples : 0u);
+            prof_pc[bi].n = 0;
+        }
+        top[at] = 0;
+        fprintf(stderr, "  perfil: cpu dormida %llu%% | gpu %llu%% (intercambio %llu%%) | pc:%s\n",
+                (unsigned long long)(prof_sleep_ns * 100 / span), (unsigned long long)(prof_gpu_ns * 100 / span),
+                (unsigned long long)(prof_swap_ns * 100 / span), top);
+        prof_sleep_ns = prof_gpu_ns = prof_swap_ns = 0;
+        memset(prof_pc, 0, sizeof prof_pc);
+        prof_samples = 0;
+    }
     if (!pn_gpu_stats.frames) {
         /* sin cuadros: el lado de la GPU y las interrupciones del PE (GXDrawDone
          * espera BP 0x45 -> PE finish -> interrupción del PI) */
@@ -385,7 +427,9 @@ static void heartbeat(void) {
 }
 
 static void present(void) {
+    uint64_t t_swap = now_ns();
     SDL_GL_SwapWindow(window);
+    prof_swap_ns += now_ns() - t_swap;
     if (show_fps) {
         static uint64_t t0; static unsigned frames;
         frames++;
@@ -501,6 +545,7 @@ int main(int argc, char** argv) {
         while (SDL_PollEvent(&e)) if (e.type == SDL_QUIT) QUIT_SET();
         if (wii_mode) poll_wii(); else poll_pad();
         heartbeat();
+        prof_sample(*(volatile u32*)&cpu.pc);
         size_t r = atomic_load_explicit(&ring_r, memory_order_relaxed);
         size_t wpos = atomic_load_explicit(&ring_w, memory_order_acquire);
         if (r == wpos) {
@@ -512,7 +557,9 @@ int main(int argc, char** argv) {
         size_t at = r % RING, n = wpos - r;
         if (n > RING - at) n = RING - at; /* hasta el final del anillo; el resto en la vuelta */
         if (n > 256u << 10) n = 256u << 10; /* trozos de 256 KiB: los eventos no esperan */
+        uint64_t t_gpu = now_ns();
         gx_fifo_feed(ring + at, n);
+        prof_gpu_ns += now_ns() - t_gpu;
         fifo_bytes += n;
         atomic_store_explicit(&ring_r, r + n, memory_order_release);
         SDL_CondSignal(ring_cond);

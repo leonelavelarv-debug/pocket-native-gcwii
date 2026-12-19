@@ -21,6 +21,10 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.26: primera imagen de SOUP01 (aviso de salud y seguridad), pero 5 cuadros en 95 s. El
+  latido mide dónde se va el tiempo: CPU dormida (va sobrada), GPU analizando/dibujando,
+  intercambio de búferes, y las direcciones más frecuentes del CPU. Perfil de SOUP01 a
+  resolución completa (scale 1.0), como pidió el usuario
 - [x] 0.2.25: listas de dibujo (GXBeginDisplayList). Si el FIFO de la CPU (PI 0x0C) no es el de la
   GPU (CP 0x20), lo que sale del gather pipe se guarda en la RAM en el puntero de escritura de PI
   y no va a la GPU. Antes las listas de EGG::DrawGX se analizaban como si se dibujaran, con un
