@@ -72,7 +72,32 @@ int main(void) {
     CHECK(fst_addr == 0x817FFFC0u && pn_r32(&cpu, fst_addr + 8) == 3);
     disc_close();
     pn_mem_shutdown();
+
+    /* Wii: el IOS en marcha (0x3140) y el que pide el disco (0x3188) deben
+     * coincidir o el SDK muestra "ERROR #002" (SOUP01). Antes: IOS36 y 0. */
+    /* cabecera de Wii: firma en 0x18 y desplazamientos guardados >> 2 */
+    p32(boot + 0x18, 0x5D1C9EA3u);
+    p32(boot + 0x420, 0x10000 >> 2); p32(boot + 0x424, 0x20000 >> 2);
+    p32(boot + 0x428, 0x30 >> 2); p32(boot + 0x42C, 0x30 >> 2);
+    snprintf(path, sizeof path, "%s/sys/boot.bin", r); wfile(path, boot, sizeof boot);
+    for (int with_tmd = 0; with_tmd <= 1; with_tmd++) {
+        if (with_tmd) {
+            static uint8_t tmd[0x1E4];
+            p32(tmd, 0x00010001u);
+            p32(tmd + 0x184, 1); p32(tmd + 0x188, 58); /* IOS58 */
+            snprintf(path, sizeof path, "%s/tmd.bin", r); wfile(path, tmd, sizeof tmd);
+        }
+        CHECK(disc_open(r) == 0);
+        if (pn_mem_init(PN_CONSOLE_WII)) return 2;
+        pn_cpu_attach(&cpu);
+        CHECK(boot_game(&cpu, 1, &info) == 0);
+        uint32_t running = pn_r32(&cpu, 0x80003140u), wanted = pn_r32(&cpu, 0x80003188u);
+        CHECK(running == wanted);
+        CHECK((running >> 16) == (with_tmd ? 58u : 56u));
+        disc_close();
+        pn_mem_shutdown();
+    }
     if (failures) return 1;
-    puts("disco extraído + arranque DOL OK");
+    puts("disco extraído + arranque DOL + IOS del TMD OK");
     return 0;
 }

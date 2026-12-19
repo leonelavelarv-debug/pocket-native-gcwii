@@ -142,7 +142,16 @@ int boot_game(CPUState* cpu, int wii, PnBootInfo* info) {
         put32(0x80003128u, 0x933E0000u);
         put32(0x80003130u, 0x933E0000u); /* montón de IOS */
         put32(0x80003134u, 0x93400000u);
-        put32(0x80003140u, 0x00240000u); /* IOS36: la HLE de IOS es fase 2 */
+        /* IOS en marcha (0x3140) y el que pide el TMD del disco (0x3188),
+         * (número << 16) | revisión. El SDK reciente (IOS55 y posteriores)
+         * compara los dos y, si no coinciden, OSFatal "ERROR #002" (SOUP01).
+         * Antes se ponía IOS36 y 0x3188 quedaba a 0. Sin TMD: IOS56 v5661,
+         * el de los juegos de la última época. */
+        uint32_t ios = disc_tmd_ios();
+        uint32_t ios_rev = ios ? (ios << 16) | 0xFFFFu : 0x0038161Du;
+        if (ios == 56u) ios_rev = 0x0038161Du;
+        put32(0x80003140u, ios_rev);
+        put32(0x80003188u, ios_rev);
         memcpy(pn_host(0x80003180u), hdr, 4);
     }
 
@@ -152,5 +161,8 @@ int boot_game(CPUState* cpu, int wii, PnBootInfo* info) {
     cpu->gpr[1] = 0x816FFFF0u;
     fprintf(stderr, "boot: %.6s entrada %08X, código %08X-%08X, FST %08X (%u bytes)\n",
             (const char*)hdr, info->entry, tmin, tmax, fst_addr, fst_size);
+    if (wii)
+        fprintf(stderr, "boot: IOS%u (%s)\n", (unsigned)(be32(pn_host(0x80003140u)) >> 16),
+                disc_tmd_ios() ? "del TMD del disco" : "sin tmd.bin: IOS56 por defecto");
     return 0;
 }

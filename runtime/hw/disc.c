@@ -209,6 +209,21 @@ int64_t disc_extent(uint64_t off) {
     return -1;
 }
 
+/* IOS que pide el juego: el TMD de la partición (system_version en 0x184,
+ * 0x00000001_000000NN = IOSNN). Dolphin lo deja en DATA/tmd.bin al extraer.
+ * 0 si no hay TMD legible (ISO o carpeta sin él). */
+uint32_t disc_tmd_ios(void) {
+    if (iso || !root[0]) return 0;
+    char path[1100];
+    snprintf(path, sizeof path, "%s/tmd.bin", root);
+    size_t n = 0;
+    uint8_t* tmd = slurp(path, &n);
+    uint32_t ios = 0;
+    if (tmd && n >= 0x18C && be32(tmd + 0x184) == 1u) ios = be32(tmd + 0x188);
+    free(tmd);
+    return ios < 256u ? ios : 0;
+}
+
 void disc_close(void) {
     if (iso) fclose(iso);
     iso = NULL;
