@@ -21,6 +21,10 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.24: el gather pipe recoge toda la página 0x0C008000-0x0C008FFF. Las escrituras de 8 bytes
+  (stfd/psq_st, p. ej. GXLoadPosMtxImm) se parten en dos y la segunda mitad iba a 0xCC008004,
+  donde se perdía: la FIFO se desincronizaba y el analizador esperaba 21387 bytes de un "dibujo"
+  B3 inexistente, tragándose el BP 0x45 de GXDrawDone (SOUP01, 0.2.23). Prueba en gp_flush
 - [x] 0.2.23: diagnóstico de GXDrawDone. La lista de hilos de 0.2.22 mostró el hilo principal
   dormido en GXDrawDone (dSys_c::execute -> EGG::AsyncDisplay::beginFrame) y el CPU ocioso: el
   PE finish nunca llega. Sin cuadros, el latido añade el estado de la GPU (bytes esperando y

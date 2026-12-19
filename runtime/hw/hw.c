@@ -548,6 +548,16 @@ uint32_t pn_mmio_read(uint32_t ea, unsigned size) {
 }
 
 void pn_mmio_write(uint32_t ea, uint32_t v, unsigned size) {
+    /* El gather pipe recoge toda la página 0x0C008000-0x0C008FFF (como en
+     * Dolphin), no solo su primera dirección. Una escritura de 8 bytes
+     * (stfd, psq_st: GXLoadPosMtxImm copia matrices así) llega aquí partida
+     * en dos y la segunda mitad va a 0xCC008004: se perdía, el analizador
+     * de la FIFO se desincronizaba y se tragaba el BP 0x45 de GXDrawDone
+     * (SOUP01: esperando 21387 bytes de un "dibujo" B3 inexistente). */
+    if ((ea & 0x0FFFF000u) == 0x0C008000u) {
+        pn_gp_put(size == 1 ? v : size == 2 ? __builtin_bswap16((uint16_t)v) : __builtin_bswap32(v), size);
+        return;
+    }
     unsigned off;
     int b = block_of(ea, &off);
     if (b < 0) return;

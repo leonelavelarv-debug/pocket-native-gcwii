@@ -99,6 +99,22 @@ int main(void) {
            (unsigned long long)pn_gp_stats.latency, (unsigned long long)pn_gp_stats.flushes);
     CHECK(pn_gp_stats.sync >= 1 && pn_gp_stats.mmio >= 1 && pn_gp_stats.latency >= 1);
     pn_mem_shutdown();
+    /* 4) escrituras de 8 bytes (stfd/psq_st: GXLoadPosMtxImm) enteras. Antes
+     * la segunda mitad iba a 0xCC008004 y se perdía: la FIFO se desincronizaba */
+    {
+        size_t before = delivered;
+        pn_w8(&cpu, 0xCC008000u, 0x10);                         /* LOAD_XF_REG */
+        pn_w32(&cpu, 0xCC008000u, (1u << 16) | 0x1000u);        /* 2 palabras */
+        pn_w64(&cpu, 0xCC008000u, 0x3F8000003F800000ull);        /* 1.0, 1.0 */
+        pn_w8(&cpu, 0xCC008000u, 0x61);
+        pn_w32(&cpu, 0xCC008000u, 0x45000002u);                 /* GXSetDrawDone */
+        for (int i = 0; i < 14; i++) pn_w8(&cpu, 0xCC008000u, 0x00);
+        ppc_memory_fence();
+        CHECK(delivered - before == 32);
+        CHECK(pi_cause() & PI_INT_PE_FINISH);                   /* el BP 0x45 no se perdió */
+        clear_pe(&cpu);
+    }
+
     if (failures) return 1;
     puts("gather pipe: sync, lectura de PE y latencia entregan el último bloque OK");
     return 0;
