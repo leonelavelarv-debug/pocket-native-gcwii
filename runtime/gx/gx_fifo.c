@@ -102,7 +102,7 @@ void gx_load_bp(uint32_t value) {
     case 0x00: gx.dirty |= GX_DIRTY_TEV | GX_DIRTY_PE | GX_DIRTY_TEXGEN; break;
     case 0x20: case 0x21: case 0x59: gx.dirty |= GX_DIRTY_SCISSOR; break;
     case 0x40: case 0x41: case 0x42: case 0x43: gx.dirty |= GX_DIRTY_PE; break;
-    case 0x45: gx.draw_done = 1; backend.sync_point(); break;
+    case 0x45: gx.draw_done = 1; gx_draw_done_seen++; backend.sync_point(); break;
     case 0x47: /* PE_TOKEN: solo el valor */
     case 0x48: /* PE_TOKEN_INT: valor + interrupción si está habilitada */
         gx.pe_token = data & 0xFFFFu;
@@ -230,6 +230,21 @@ static size_t parse(const uint8_t* p, size_t n) {
         }
     }
     return i;
+}
+
+volatile unsigned long long gx_draw_done_seen;
+
+/* Para el latido: bytes esperando a completar un comando y cuál es. Si un
+ * dibujo pide más bytes de los que llegan (tamaño de vértice mal calculado),
+ * el analizador se queda esperando y se traga lo que venga detrás (por
+ * ejemplo el BP 0x45 de GXDrawDone). Se lee desde otro hilo: es una pista. */
+void gx_fifo_state(size_t* pending, unsigned* cmd, size_t* need) {
+    size_t n = carry_len;
+    *pending = n;
+    *cmd = n ? carry[0] : 0;
+    *need = 0;
+    if (n >= 3 && carry[0] >= 0x80 && carry[0] < 0xC0)
+        *need = 3 + (size_t)be16(carry + 1) * gx_vertex_size(carry[0] & 7u);
 }
 
 void gx_fifo_feed(const uint8_t* data, size_t size) {

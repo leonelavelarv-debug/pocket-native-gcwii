@@ -48,7 +48,10 @@ void hw_pe_set_token(uint16_t token); /* BP 0x47: solo el valor */
 void hw_set_audio_sink(void (*sink)(const int16_t* be_stereo, unsigned frames, unsigned rate));
 void hw_raise(uint32_t pi_cause);
 void hw_lower(uint32_t pi_cause);
-uint64_t hw_dsp_lists(void); /* listas de órdenes AX recibidas por el DSP */
+uint64_t hw_dsp_lists(void);
+/* para el latido: máscara y causa del PI, PE_INTSR, PE finish aplicados,
+ * saltos de reloj impedidos (IOS o gather pipe pendientes) */
+void hw_debug(uint32_t* pi_mask, uint32_t* pi_cause, uint32_t* pe_sr, uint64_t* finishes, uint64_t* idle_blocked); /* listas de órdenes AX recibidas por el DSP */
 
 /* ---- disco ---- */
 int disc_open(const char* path); /* ISO de GC, o carpeta extraída (sys/ + files/) */

@@ -332,6 +332,20 @@ static void heartbeat(void) {
             atomic_load_explicit(&vi_count, memory_order_relaxed), (unsigned long long)(fifo_bytes >> 10),
             pn_gpu_stats.frames, pn_gpu_stats.efb_copies, (unsigned long long)pn_idle_skips);
     last_disp = d;
+    if (!pn_gpu_stats.frames) {
+        /* sin cuadros: el lado de la GPU y las interrupciones del PE (GXDrawDone
+         * espera BP 0x45 -> PE finish -> interrupción del PI) */
+        size_t pend, need;
+        unsigned cmd;
+        uint32_t mask, cause, pesr;
+        uint64_t fin, blocked;
+        gx_fifo_state(&pend, &cmd, &need);
+        hw_debug(&mask, &cause, &pesr, &fin, &blocked);
+        fprintf(stderr, "  gpu: esperando %zu bytes (cmd %02X, pide %zu) | BP45 %llu | PE finish %llu | PE_SR %04X"
+                        " | PI máscara %08X causa %08X | saltos impedidos %llu\n",
+                pend, cmd, need, (unsigned long long)gx_draw_done_seen, (unsigned long long)fin, (unsigned)pesr,
+                (unsigned)mask, (unsigned)cause, (unsigned long long)blocked);
+    }
     /* sin ningún cuadro todavía: a los 15 y 45 s, dónde gira el juego aunque
      * el pc cambie (un bucle que espera algo del hardware) */
     if (!pn_gpu_stats.frames && (secs == 15u || secs == 45u)) {

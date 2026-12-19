@@ -105,6 +105,8 @@ void gx_init(const GxBackend* backend);
 /* Procesa bytes de comandos (big-endian). Guarda lo que quede a medias
  * para la siguiente llamada. Hilo de la GPU. */
 void gx_fifo_feed(const uint8_t* data, size_t size);
+void gx_fifo_state(size_t* pending, unsigned* cmd, size_t* need); /* diagnóstico */
+extern volatile unsigned long long gx_draw_done_seen;             /* BP 0x45 vistos */
 /* Procesa una lista de pantalla en memoria del invitado (CALL_DL). */
 void gx_run_display_list(uint32_t address, uint32_t size);
 /* Llamado por el hardware al escribir registros de BP desde el CPU, etc. */

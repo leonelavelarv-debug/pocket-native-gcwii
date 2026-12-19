@@ -38,9 +38,11 @@ typedef struct {
 } Slot;
 static Slot cache[CACHE_SIZE];
 
-void pn_lookup_flush(void) { memset(cache, 0, sizeof(cache)); }
+static void idle_cache_clear(void);
+void pn_lookup_flush(void) { memset(cache, 0, sizeof(cache)); idle_cache_clear(); }
 
 void pn_lookup_invalidate(uint32_t ea, uint32_t len) {
+    idle_cache_clear(); /* código reescrito: el análisis de bucles ya no vale */
     for (uint32_t a = ea & ~3u; a - (ea & ~3u) < len; a += 4u) {
         uint32_t keys[2] = {a, a < PN_MEM1_SIZE ? (a | 0x80000000u) : (a & 0x3FFFFFFFu)};
         for (int k = 0; k < 2; k++) {
@@ -367,7 +369,20 @@ static int idle_insn_ok(u32 w) {
     default: return 0;
     }
 }
+static int idle_loop_scan(u32 pc);
+/* resultado por dirección: el análisis se repite en cada vuelta del bucle */
+#define IDLE_CACHE 64u
+static struct { u32 pc; int idle; } idle_cache[IDLE_CACHE];
+static void idle_cache_clear(void) { memset(idle_cache, 0, sizeof idle_cache); }
 int pn_is_idle_loop(u32 pc) {
+    unsigned k = (pc >> 2) & (IDLE_CACHE - 1u);
+    if (idle_cache[k].pc == pc && pc) return idle_cache[k].idle;
+    int r = idle_loop_scan(pc);
+    idle_cache[k].pc = pc;
+    idle_cache[k].idle = r;
+    return r;
+}
+static int idle_loop_scan(u32 pc) {
     if ((pc & 3u) || PN_IS_MMIO(pc) || !alias_readable(pc, 32u)) return 0;
     for (u32 i = 0; i < 8u; i++) {
         u32 at = pc + 4u * i, w = read_be(pn_host(at));

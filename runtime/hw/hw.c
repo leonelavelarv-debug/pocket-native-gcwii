@@ -167,6 +167,7 @@ static uint64_t tb_offset, tb_last;
 /* El CPU solo espera (bucle de espera, ver pn_run_ext.h): en el próximo
  * avance el reloj salta hasta el siguiente evento del hardware. */
 static int idle_pending;
+static uint64_t pe_finishes, idle_blocked_count;
 void pn_events_idle(CPUState* ctx) { (void)ctx; idle_pending = 1; }
 static uint64_t next_event(void) {
     uint64_t next = next_vi;
@@ -188,7 +189,10 @@ void pn_events_advance(CPUState* ctx) {
         /* una respuesta del IOS o un correo del DSP pendientes también son
          * eventos: con esas colas no vacías no saltar */
         uint64_t next = next_event();
-        if (next > cycles && !(cfg.wii && ios_busy()) && !pn_gp_pending()) cycles = next;
+        if (next > cycles) {
+            if (!(cfg.wii && ios_busy()) && !pn_gp_pending()) cycles = next;
+            else idle_blocked_count++;
+        }
     }
     if (ctx->timebase != tb_last) tb_offset = ctx->timebase - before / TB_DIV;
     ctx->timebase = tb_last = cycles / TB_DIV + tb_offset;
@@ -247,7 +251,7 @@ static void pe_apply(void) {
     if (ev & PE_EV_TOKEN_VAL) wr16(B_PE, 0x0E, (uint16_t)atomic_load_explicit(&pe_ev_token, memory_order_relaxed));
     uint16_t sr = rd16(B_PE, 0x0A);
     if (ev & PE_EV_TOKEN_IRQ) { sr |= 0x4; if (sr & 0x1) hw_raise(PI_INT_PE_TOKEN); }
-    if (ev & PE_EV_FINISH) { sr |= 0x8; if (sr & 0x2) hw_raise(PI_INT_PE_FINISH); }
+    if (ev & PE_EV_FINISH) { sr |= 0x8; pe_finishes++; if (sr & 0x2) hw_raise(PI_INT_PE_FINISH); }
     wr16(B_PE, 0x0A, sr);
 }
 
@@ -376,6 +380,13 @@ static uint32_t dsp_rom_param;
 static uint64_t dsp_cmdlists;
 
 uint64_t hw_dsp_lists(void) { return dsp_cmdlists; }
+void hw_debug(uint32_t* pi_mask, uint32_t* pi_cause_now, uint32_t* pe_sr, uint64_t* finishes, uint64_t* idle_blocked) {
+    *pi_mask = rd32(B_PI, 0x04);
+    *pi_cause_now = atomic_load(&pi_cause);
+    *pe_sr = rd16(B_PE, 0x0A);
+    *finishes = pe_finishes;
+    *idle_blocked = idle_blocked_count;
+}
 
 static void dsp_send_irq(uint32_t m) {
     dsp_send(m);

@@ -21,6 +21,11 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.23: diagnóstico de GXDrawDone. La lista de hilos de 0.2.22 mostró el hilo principal
+  dormido en GXDrawDone (dSys_c::execute -> EGG::AsyncDisplay::beginFrame) y el CPU ocioso: el
+  PE finish nunca llega. Sin cuadros, el latido añade el estado de la GPU (bytes esperando y
+  qué comando los pide, BP 0x45 vistos, PE finish aplicados, PE_SR, máscara y causa del PI) y
+  cuántos saltos de reloj se impidieron. Caché del análisis de bucles de espera
 - [x] 0.2.22: saltos de reloj en bucles de espera. Con 0.2.21 el audio AX corre (5545 listas) y
   SOUP01 queda con todos los hilos dormidos y el CPU en el bucle ocioso de SelectThread, pero
   el reloj del juego avanzaba a ~1/3 (15 VI/s). Un bucle que solo lee y compara y agota su
