@@ -169,6 +169,21 @@ int main(int argc, char** argv) {
               read32(pn_host(CTX + 0x19C)) == 0x32u && read32(pn_host(CTX + 0x84)) == SENTINEL);
         CHECK((pn_host(CTX + 0x1A3)[0] & 2u) && (c.msr & 0x30u) == 0x30u);
         c.exception = 0;
+        if (wii) {
+            /* contexto en MEM2, como los hilos de Skyward Sword: antes el
+             * tramo se paraba en el primer stw (0x808) para siempre */
+            const u32 CTX2 = 0x10004000u;
+            memset(pn_host(CTX2), 0, 0x200);
+            p = pn_host(0xC0); p[0] = 0x10; p[1] = 0; p[2] = 0x40; p[3] = 0;
+            p = pn_host(0xD4); p[0] = 0x90; p[1] = 0; p[2] = 0x40; p[3] = 0;
+            c.exception = PPC_EXC_FP_UNAVAILABLE;
+            c.srr0 = 0x80004584u; c.srr1 = 0x32u; c.msr = 0x2u; c.pc = 0x800u; c.lr = SENTINEL;
+            c.gpr[3] = 0x5678u; c.gpr[4] = 0;
+            PnRunResult r2 = pn_run(&c, &g, &quit);
+            CHECK(r2 == PN_RUN_MISS && c.pc == SENTINEL && c.gpr[4] == 77);
+            CHECK(read32(pn_host(CTX2 + 12)) == 0x5678u && read32(pn_host(CTX2 + 0x198)) == 0x80004584u);
+            c.exception = 0;
+        }
     }
     /* Bucle que solo lee y compara: al agotar la rebanada el despachador
      * avisa a pn_events_idle (el reloj salta al siguiente evento). Un bucle

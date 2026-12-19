@@ -234,9 +234,16 @@ static PnFunction resolve(const PnGame* game, u32 pc, u32* run_pc) {
  * normal. */
 #define VEC_MAX_INSNS 64u
 
+static int alias_readable(u32 pc, u32 len);
+/* MEM1, MEM2 (Wii), L2 bloqueada y zonas extra. Antes solo MEM1: los
+ * contextos de los hilos de Skyward Sword están en MEM2, el tramo se
+ * detenía en "stw r3, 12(r4)" (0x808) y volvía a empezar allí para siempre. */
 static int vec_readable(u32 a) {
-    a &= PN_CANON_MASK;
-    return !(a & 3u) && a < PN_MEM1_SIZE - 4u;
+    return !(a & 3u) && alias_readable(a, 4u);
+}
+static void vec_bad_access(u32 pc, u32 ea) {
+    static int told;
+    if (!told++) fprintf(stderr, "vector: acceso fuera de la memoria en %08X (dirección %08X)\n", pc, ea);
 }
 
 static int vec_supported(u32 w) {
@@ -317,13 +324,13 @@ static void vector_stub_exec(CPUState* c) {
             if (w & 1u) vec_cr0(c, c->gpr[ra]);
             break;
         }
-        case 32: if (!vec_readable(ea)) return; c->gpr[rd] = read_be(pn_host(ea)); break;
-        case 40: if (!vec_readable(ea & ~3u)) return;
+        case 32: if (!vec_readable(ea)) { vec_bad_access(pc, ea); return; } c->gpr[rd] = read_be(pn_host(ea)); break;
+        case 40: if (!vec_readable(ea & ~3u)) { vec_bad_access(pc, ea); return; }
                  { const u8* p = pn_host(ea); c->gpr[rd] = ((u32)p[0] << 8) | p[1]; } break;
-        case 36: if (!vec_readable(ea)) return;
+        case 36: if (!vec_readable(ea)) { vec_bad_access(pc, ea); return; }
                  { u8* p = pn_host(ea); u32 v = c->gpr[rd];
                    p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)v; } break;
-        case 44: if (!vec_readable(ea & ~3u)) return;
+        case 44: if (!vec_readable(ea & ~3u)) { vec_bad_access(pc, ea); return; }
                  { u8* p = pn_host(ea); p[0] = (u8)(c->gpr[rd] >> 8); p[1] = (u8)c->gpr[rd]; } break;
         case 18: next = pc + (u32)((s32)(w << 6) >> 6 & ~3); break;
         case 16: {
