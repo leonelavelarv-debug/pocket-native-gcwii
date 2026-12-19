@@ -105,7 +105,10 @@ static uint64_t now_ns(void) {
 }
 static uint64_t next_frame_ns;
 static double frame_ns = 1e9 / 59.94;
+static atomic_uint vi_count;
+static uint64_t fifo_bytes;
 static void vi_frame(void) {
+    atomic_fetch_add_explicit(&vi_count, 1u, memory_order_relaxed);
     /* el CPU invitado no debe ir más rápido que la consola real */
     uint64_t now = now_ns();
     if (!next_frame_ns || now > next_frame_ns + 100000000ull) next_frame_ns = now;
@@ -261,6 +264,27 @@ static int cpu_thread(void* arg) {
     return 0;
 }
 
+/* Latido en log.txt (cada 5 s; pasados 2 min, cada 30 s). Si el juego se
+ * queda en negro o lo cierra la tecla de salida, dice dónde estaba el CPU y
+ * si avanzaba. pc/lr se leen desde otro hilo: solo como pista. */
+static void heartbeat(void) {
+    static uint64_t t0, next;
+    static unsigned long long last_disp;
+    uint64_t t = now_ns();
+    if (!t0) { t0 = t; next = t + 5000000000ull; return; }
+    if (t < next) return;
+    unsigned secs = (unsigned)((t - t0) / 1000000000ull);
+    next = t + (secs < 120 ? 5000000000ull : 30000000000ull);
+    unsigned long long d = *(volatile u64*)&pn_run_stats.dispatches;
+    fprintf(stderr, "[%us] cpu pc %08X lr %08X | despachos %llu (+%llu) sin código %llu | VI %u | FIFO %llu KiB"
+                    " | cuadros %u | copias EFB %u\n",
+            secs, (unsigned)*(volatile u32*)&cpu.pc, (unsigned)*(volatile u32*)&cpu.lr, d, d - last_disp,
+            (unsigned long long)*(volatile u64*)&pn_run_stats.misses,
+            atomic_load_explicit(&vi_count, memory_order_relaxed), (unsigned long long)(fifo_bytes >> 10),
+            pn_gpu_stats.frames, pn_gpu_stats.efb_copies);
+    last_disp = d;
+}
+
 static void present(void) {
     SDL_GL_SwapWindow(window);
     if (show_fps) {
@@ -377,6 +401,7 @@ int main(int argc, char** argv) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) if (e.type == SDL_QUIT) QUIT_SET();
         if (wii_mode) poll_wii(); else poll_pad();
+        heartbeat();
         size_t r = atomic_load_explicit(&ring_r, memory_order_relaxed);
         size_t wpos = atomic_load_explicit(&ring_w, memory_order_acquire);
         if (r == wpos) {
@@ -389,6 +414,7 @@ int main(int argc, char** argv) {
         if (n > RING - at) n = RING - at; /* hasta el final del anillo; el resto en la vuelta */
         if (n > 256u << 10) n = 256u << 10; /* trozos de 256 KiB: los eventos no esperan */
         gx_fifo_feed(ring + at, n);
+        fifo_bytes += n;
         atomic_store_explicit(&ring_r, r + n, memory_order_release);
         SDL_CondSignal(ring_cond);
     }

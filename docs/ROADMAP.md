@@ -21,6 +21,9 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.11: latido en log.txt cada 5 s (luego cada 30 s): pc/lr del CPU, despachos, VI, bytes
+  de FIFO, cuadros y copias del EFB. Con 0.2.10 el log quedaba mudo tras cargar los RELs y no
+  se sabía si el juego avanzaba, esperaba o se había colgado
 - [x] 0.2.10: primer arranque en la consola. SOUP01 llegó a 803A247C (`mtspr HID4, r3`) y caía en
   0x700: la tabla de SPR de DolRecomp es la de Gekko. En Wii el runtime acepta HID4 (1011) y los
   BAT 4-7 de Broadway (560-575); HID4 empieza en 0x82000000. Prueba en cpu_ops
