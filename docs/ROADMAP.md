@@ -21,6 +21,18 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.38: en 0.2.37 la calibración de MotionPlus siempre fallaba ("No se ha podido realizar
+  la calibración"), no había sonido y el vídeo de introducción no avanzaba.
+  - Calibración: el KPAD real calibra con las lecturas crudas del giroscopio, que no existen
+    (KPADReadEx es nuestro). Se encuentra dPad::ex_c::m_ex leyendo el código de la retrollamada
+    de MotionPlus y, tras 1,5 s, la calibración se marca como terminada (prueba en test_wiimote).
+  - Sonido: el DSP solo contestaba a las listas AX. Ahora runtime/hw/ax.c ejecuta la lista del
+    ucode AXWii: voces ADPCM/PCM8/PCM16 con cambio de tasa, envolvente, actualizaciones por
+    milisegundo, bucles y fin de voz, mezcla principal L/R y salida para el DMA de audio (prueba
+    en test_hw_wii). Sin AUX (reverberación), filtros ni altavoz del mando.
+  - Vídeo: con el AX las voces de streaming avanzan; nueva línea "vídeo:" en el registro (DMA de
+    la caché bloqueada y texturas I8 grandes) para ver si los planos Y/U/V cambian.
+  - Línea "audio:" en el registro: listas, voces, pico y lo que llega a SDL.
 - [x] 0.2.37: ¡SOUP01 llega a la calibración de MotionPlus, el título, el vídeo de introducción,
   la selección de archivo y el teclado para el nombre! El vídeo (THP) salía como un rectángulo
   verde: el decodificador deja cada cuadro en la caché bloqueada y lo copia a la RAM con el DMA de

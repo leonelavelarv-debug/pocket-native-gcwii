@@ -9,6 +9,7 @@
 #include "hw.h"
 #include "pn_run_ext.h"
 #include "pn_cpu.h"
+#include "hw/ax.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,6 +97,41 @@ static void test_decrementer(const PnHwConfig* config) {
     pn_cpu_attach(&cpu);
 }
 
+/* AX en HLE (0.2.38): una voz PCM16 1:1 sin bucle, mezcla principal L/R y salida R, L */
+static void w16p(uint32_t a, uint16_t v) { uint8_t* p = pn_host(a); p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static uint16_t r16p(uint32_t a) { const uint8_t* p = pn_host(a); return (uint16_t)(p[0] << 8 | p[1]); }
+static void test_ax(void) {
+    const uint32_t pb = 0x00200000u, smp = 0x00300000u, list = 0x00210000u, sur = 0x00220000u, lr = 0x00230000u;
+    for (uint32_t i = 0; i < 0x140; i += 2) w16p(pb + i, 0);
+    for (uint32_t i = 0; i < 400; i++) w16p(smp + 2 * i, 1000);
+    uint32_t cur = smp / 2, end = cur + 199;
+    w16p(pb + 2 * 4, 1);           /* src_type lineal */
+    w16p(pb + 2 * 7, 3);           /* mixer_control: L y R */
+    w16p(pb + 2 * 8, 1);           /* running */
+    w16p(pb + 2 * 10, 0x8000);     /* main_left */
+    w16p(pb + 2 * 12, 0x4000);     /* main_right */
+    w16p(pb + 2 * 58, 0x7FFF);     /* envolvente */
+    w16p(pb + 2 * 61, 0x0A);       /* PCM16 */
+    w16p(pb + 2 * 64, (uint16_t)(end >> 16)); w16p(pb + 2 * 65, (uint16_t)end);
+    w16p(pb + 2 * 66, (uint16_t)(cur >> 16)); w16p(pb + 2 * 67, (uint16_t)cur);
+    w16p(pb + 2 * 88, 1);          /* ratio 1.0 */
+    static const uint16_t cmds[] = {0x0000, 0, 0, 0x0004, 0x0020, 0x0000, 0x000B, 0x8000, 0x0022, 0x0000, 0x0023, 0x0000, 0x000E};
+    for (unsigned i = 0; i < sizeof cmds / 2; i++) w16p(list + 2 * i, cmds[i]);
+    CHECK(ax_run_list(list, sizeof cmds / 2) == 1);
+    CHECK((int16_t)r16p(lr + 4 * 10) == 499);     /* R primero */
+    CHECK((int16_t)r16p(lr + 4 * 10 + 2) == 999); /* L */
+    CHECK(r16p(lr) == 0);                         /* la historia empieza en cero */
+    uint32_t c2 = (uint32_t)r16p(pb + 2 * 66) << 16 | r16p(pb + 2 * 67);
+    CHECK(c2 == cur + 96);
+    CHECK(r16p(pb + 2 * 8) == 1);
+    CHECK(ax_run_list(list, sizeof cmds / 2) == 1);
+    CHECK(ax_run_list(list, sizeof cmds / 2) == 1); /* 288 > 200 muestras: la voz termina */
+    CHECK(r16p(pb + 2 * 8) == 0);
+    CHECK(ax_stats()->ended == 1);
+    CHECK((int16_t)r16p(lr + 4 * 95 + 2) == 0); /* tras el final, silencio */
+    (void)sur;
+}
+
 int main(void) {
     /* ---------------- Wii ---------------- */
     if (pn_mem_init(PN_CONSOLE_WII)) return 2;
@@ -106,6 +142,7 @@ int main(void) {
     if (system("rm -rf /tmp/pn_hw_nand && mkdir -p /tmp/pn_hw_nand") != 0) return 2;
     ios_init("/tmp/pn_hw_nand", "PNTW01", 4);
     hw_set_audio_sink(sink);
+    test_ax();
 
     pn_w32(&cpu, 0xCD000000u, 0x10004000u);         /* PPCMSG: petición en MEM2 */
     pn_w32(&cpu, 0xCD006C00u, 0x00000040u);         /* AI_CR por el espejo de Wii: DMA a 32 kHz */

@@ -374,6 +374,32 @@ static TexEntry* tex_slot(uint32_t addr) {
 
 static GLenum gl_wrap(unsigned w) { return w == 0 ? GL_CLAMP_TO_EDGE : w == 2 ? GL_MIRRORED_REPEAT : GL_REPEAT; }
 
+/* Diagnóstico de vídeo (0.2.38): texturas I8 grandes (los planos Y/U/V de
+ * un THP) usadas en el intervalo, y si su contenido cambió (subidas). */
+typedef struct { uint32_t addr; uint16_t w, h; uint32_t binds, uploads; } BigI8;
+static BigI8 big_i8[8];
+static unsigned big_i8_n;
+static void note_i8(uint32_t addr, unsigned w, unsigned h, int uploaded) {
+    BigI8* b = NULL;
+    for (unsigned i = 0; i < big_i8_n; i++)
+        if (big_i8[i].addr == addr) { b = &big_i8[i]; break; }
+    if (!b) {
+        if (big_i8_n >= 8) return;
+        b = &big_i8[big_i8_n++];
+        b->addr = addr; b->w = (uint16_t)w; b->h = (uint16_t)h; b->binds = b->uploads = 0;
+    }
+    b->binds++;
+    if (uploaded) b->uploads++;
+}
+void gx_debug_textures(char* out, size_t cap) {
+    size_t at = 0;
+    out[0] = 0;
+    for (unsigned i = 0; i < big_i8_n && at + 48 < cap; i++)
+        at += (size_t)snprintf(out + at, cap - at, " %08X %ux%u usos %u subidas %u;", big_i8[i].addr, big_i8[i].w,
+                               big_i8[i].h, big_i8[i].binds, big_i8[i].uploads);
+    big_i8_n = 0;
+}
+
 static GLuint bind_texture(unsigned map) {
     unsigned b = map < 4 ? 0x80 + map : 0xA0 + (map - 4);
     uint32_t mode0 = gx.bp[b], img0 = gx.bp[b + 8], img3 = gx.bp[b + 0x14], tlut = gx.bp[b + 0x18];
@@ -424,6 +450,7 @@ static GLuint bind_texture(unsigned map) {
             e->bytes = out;
             pn_gpu_stats.texture_bytes += out;
             pn_gpu_stats.texture_uploads++;
+            if (fmt == GX_TF_I8 && w * h >= 128u * 128u) note_i8(addr, w, h, 1);
             e->addr = addr; e->fmt = fmt; e->w = w; e->h = h; e->tlut_key = tlut_key; e->from_efb = 0;
             /* marcar el uso ANTES de expulsar: si no, la textura recién subida era
              * la candidata más vieja y se borraba a sí misma (id GL 0) */
@@ -431,6 +458,7 @@ static GLuint bind_texture(unsigned map) {
             tex_evict_if_needed();
         } else {
             glBindTexture(GL_TEXTURE_2D, e->tex);
+            if (fmt == GX_TF_I8 && w * h >= 128u * 128u) note_i8(addr, w, h, 0);
         }
         e->hash = hash;
         e->checked_frame = gx.frame;

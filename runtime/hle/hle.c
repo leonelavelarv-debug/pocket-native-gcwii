@@ -304,7 +304,9 @@ static uint32_t mpls_slot_base, mpls_slot_stride;
 typedef struct { int known; uint32_t a, b; int cb; } Lin; /* valor = a + b*canal */
 /* Lee el código de KPADSetControlMplsCallback(chan=r3, cb=r4) y devuelve
  * dónde guarda cb: base + canal*stride. 0 si no se reconoce. */
-int hle_decode_cb_slot(uint32_t f, uint32_t* base, uint32_t* stride) {
+/* mode 0: el stw del puntero de retrollamada (r4); mode 1: el primer stb/stbx
+ * cuya dirección depende del canal (r3) */
+static int decode_lin(uint32_t f, int mode, uint32_t* base, uint32_t* stride) {
     Lin r[32];
     memset(r, 0, sizeof r);
     r[3].known = 1; r[3].b = 1;
@@ -339,7 +341,19 @@ int hle_decode_cb_slot(uint32_t f, uint32_t* base, uint32_t* stride) {
             Lin v = {0};
             if (mb == 0 && me == 31 - sh && r[d].known) { v.known = 1; v.a = r[d].a << sh; v.b = r[d].b << sh; }
             r[a] = v;
-        } else if (op == 36) { /* stw d, simm(a) */
+        } else if (op == 38 && mode == 1) { /* stb d, simm(a) */
+            if (a != 0 && r[a].known && r[a].b) {
+                *base = r[a].a + (uint32_t)(int32_t)simm;
+                *stride = r[a].b;
+                return 1;
+            }
+        } else if (op == 31 && ((in >> 1) & 0x3FF) == 215 && mode == 1) { /* stbx d, a, b */
+            if (a != 0 && r[a].known && r[b].known && (r[a].b + r[b].b)) {
+                *base = r[a].a + r[b].a;
+                *stride = r[a].b + r[b].b;
+                return 1;
+            }
+        } else if (op == 36 && mode == 0) { /* stw d, simm(a) */
             if (r[d].cb && a != 0 && r[a].known && r[a].b) {
                 *base = r[a].a + (uint32_t)(int32_t)simm;
                 *stride = r[a].b;
@@ -352,6 +366,75 @@ int hle_decode_cb_slot(uint32_t f, uint32_t* base, uint32_t* stride) {
         }
     }
     return 0;
+}
+int hle_decode_cb_slot(uint32_t f, uint32_t* base, uint32_t* stride) { return decode_lin(f, 0, base, stride); }
+
+/* ---- calibración de la MotionPlus (0.2.38) ---------------------------------
+ * dPad::ex_c::workMplsCalibration copia cada cuadro KPADWorkMplsCalibration()
+ * en mCalibrationWork (+0x40) mientras mIsCalibrating (+0x47); 0.0 es "hecho".
+ * El KPAD real calibra con las lecturas crudas del giroscopio, que aquí no
+ * existen (KPADReadEx es nuestro): nunca llegaba a 0 y a los 30 s salía
+ * "No se ha podido realizar la calibración". Tras 1,5 s de reloj del juego con
+ * el mando "quieto" se marca como terminada, igual que hace el propio
+ * workMplsCalibration: mIsCalibrating = 0, mCalibrationWork = 0, field_0x48 = 60.
+ * dPad::ex_c::m_ex se encuentra sin símbolos: la retrollamada de MotionPlus
+ * (control_mpls_callback) salta a on_0x54..on_0x57, que hacen
+ * m_ex[canal].field_0x54..57 = true; sus cuatro stb dan la base y el tamaño. */
+static int ex_state; /* 0 sin buscar, 1 encontrada, -1 no */
+static uint32_t ex_base, ex_stride;
+static uint64_t calib_t0;
+
+int hle_find_ex_array(uint32_t cb, uint32_t* base, uint32_t* stride) {
+    uint32_t addr[8], st[8];
+    unsigned n = 0;
+    for (unsigned i = 0; i < 24 && n < 8; i++) {
+        uint32_t pc = cb + 4u * i, in = R32(pc);
+        if (in == 0x4E800020u) break;
+        if ((in >> 26) == 18 && !(in & 2)) { /* b/bl relativo */
+            int32_t li = (int32_t)(in & 0x03FFFFFCu);
+            if (li & 0x02000000) li -= 0x04000000;
+            uint32_t t = pc + (uint32_t)li, a, s2;
+            if ((t & 0xF0000003u) == 0x80000000u && decode_lin(t, 1, &a, &s2)) { addr[n] = a; st[n] = s2; n++; }
+        }
+    }
+    if (n < 2) return 0;
+    uint32_t lo = addr[0], hi = addr[0];
+    for (unsigned k = 0; k < n; k++) {
+        if (st[k] != st[0]) return 0;
+        if (addr[k] < lo) lo = addr[k];
+        if (addr[k] > hi) hi = addr[k];
+    }
+    /* field_0x54..0x57: cuatro bytes seguidos, el más bajo es +0x54 */
+    if (n != 4 || hi - lo != 3 || st[0] < 0x100u || st[0] > 0x10000u) return 0;
+    *base = lo - 0x54u;
+    *stride = st[0];
+    return 1;
+}
+
+static void mpls_calibration(CPUState* c) {
+    if (mpls_slot_state != 1) return;
+    if (ex_state == 0) {
+        uint32_t cb = R32(mpls_slot_base);
+        if ((cb & 0xF0000003u) != 0x80000000u) return;
+        ex_state = hle_find_ex_array(cb, &ex_base, &ex_stride) ? 1 : -1;
+        if (ex_state == 1)
+            fprintf(stderr, "hle: dPad::ex_c::m_ex en %08X (tamaño %u): calibración de la MotionPlus simulada\n",
+                    ex_base, ex_stride);
+        else
+            fprintf(stderr, "hle: no se encontró dPad::ex_c::m_ex desde la retrollamada %08X: sin calibración simulada\n", cb);
+    }
+    if (ex_state != 1) return;
+    uint32_t e = ex_base; /* canal 0 */
+    if (!*pn_host(e + 0x47)) { calib_t0 = 0; return; }
+    uint64_t tb = c->timebase ? c->timebase : 1;
+    if (!calib_t0) { calib_t0 = tb; return; }
+    if (tb - calib_t0 < 91125000ull) return; /* 1,5 s a 60,75 MHz */
+    W8(e + 0x47, 0);
+    W32(e + 0x40, 0);  /* 0.0f */
+    W32(e + 0x48, 60);
+    calib_t0 = 0;
+    static unsigned logged;
+    if (logged++ < 5) fprintf(stderr, "hle: calibración de la MotionPlus terminada\n");
 }
 
 static void mpls_config_done(CPUState* c) {
@@ -395,6 +478,7 @@ static int hle_kpad_read(CPUState* c, int ex) {
     fill_kpad(status, c->timebase ? c->timebase : 1);
     if (result) W32(result, 0);
     mpls_config_done(c); /* restaura los registros: va antes de fijar r3 */
+    mpls_calibration(c);
     c->gpr[3] = 1; /* una muestra por lectura, nunca más de las pedidas */
     return 1;
 }
@@ -430,6 +514,8 @@ int hle_load_hooks(const char* path) {
     nhooks = 0;
     mpls_get_status_addr = 0;
     mpls_slot_state = 0;
+    ex_state = 0;
+    calib_t0 = 0;
     while (fscanf(f, "%127s %lx", name, &addr) == 2) {
         for (unsigned k = 0; k < sizeof known / sizeof known[0]; k++)
             if (!strcmp(known[k].name, name) && nhooks < 64) {

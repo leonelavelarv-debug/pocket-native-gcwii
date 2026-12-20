@@ -30,6 +30,7 @@
 #include "gx/gx.h"
 #include "gx/gx_gles.h"
 #include "hw/hw.h"
+#include "hw/ax.h"
 #include "hle/hle.h"
 #include "wii/ios.h"
 
@@ -167,8 +168,9 @@ static void audio_sink(const int16_t* be, unsigned frames, unsigned rate) {
     }
     for (unsigned done = 0; done < frames;) {
         unsigned n = frames - done < 4096u ? frames - done : 4096u;
+        /* el DMA de audio va en orden R, L (como el hardware y el ucode AX); SDL quiere L, R */
         for (unsigned i = 0; i < 2 * n; i++) {
-            uint16_t v = (uint16_t)be[2 * done + i];
+            uint16_t v = (uint16_t)be[2 * done + (i ^ 1u)];
             buf[i] = (int16_t)((v >> 8) | (v << 8));
         }
         if (direct) SDL_QueueAudio(audio, buf, n * 4);
@@ -396,6 +398,32 @@ static void heartbeat(void) {
             uint32_t m, c, sr; uint64_t fin, blocked;
             hw_debug(&m, &c, &sr, &fin, &blocked);
             fprintf(stderr, "  %s | saltos impedidos %llu\n", ipc_line, (unsigned long long)blocked);
+            /* audio: lo que mezcla el AX en HLE y lo que llega a SDL */
+            static AxStats ap;
+            static unsigned long long in0, drop0;
+            AxStats an = *(volatile const AxStats*)ax_stats();
+            unsigned q = audio ? SDL_GetQueuedAudioSize(audio) : 0;
+            fprintf(stderr, "  audio: listas AX %llu | voces %llu (ms %llu) | muestras %llu | terminadas %llu"
+                            " | pico %d | salidas %llu | malas %llu | a SDL %llu cuadros (descartados %llu) | cola %u ms\n",
+                    (unsigned long long)(an.lists - ap.lists), (unsigned long long)(an.voices - ap.voices),
+                    (unsigned long long)(an.voice_ms - ap.voice_ms), (unsigned long long)(an.samples - ap.samples),
+                    (unsigned long long)(an.ended - ap.ended), (int)an.peak, (unsigned long long)(an.outputs - ap.outputs),
+                    (unsigned long long)(an.bad_addr + an.unknown - ap.bad_addr - ap.unknown),
+                    audio_frames_in - in0, audio_frames_dropped - drop0, audio_freq ? q / 4u * 1000u / (unsigned)audio_freq : 0u);
+            ((AxStats*)ax_stats())->peak = 0;
+            /* vídeo THP: el decodificador deja cada cuadro en la caché bloqueada y lo
+             * copia a la RAM por DMA; las texturas I8 grandes son sus planos Y/U/V */
+            static unsigned long long lin0;
+            char tx[400];
+            gx_debug_textures(tx, sizeof tx);
+            unsigned long long out_n = pn_lc_dma_out_n, lin = pn_lc_dma_in;
+            if (out_n || lin != lin0 || tx[0])
+                fprintf(stderr, "  vídeo: DMA caché->RAM %llu [%08X-%08X] RAM->caché %llu | I8 grandes:%s\n", out_n,
+                        (unsigned)pn_lc_dma_lo, (unsigned)pn_lc_dma_hi, lin - lin0, tx[0] ? tx : " ninguna");
+            pn_lc_dma_out_n = 0; pn_lc_dma_lo = pn_lc_dma_hi = 0;
+            lin0 = lin;
+            ap = an;
+            in0 = audio_frames_in; drop0 = audio_frames_dropped;
         }
         r0 = r; b0 = b;
         /* casi nada que dibujar (pantalla negra, carga): a qué espera cada hilo */
@@ -658,7 +686,9 @@ int main(int argc, char** argv) {
     fprintf(stderr, "caché: dcbst %llu, dcbf %llu, dcbi %llu, icbi %llu\n", (unsigned long long)pn_cacheop_stats.dcbst,
             (unsigned long long)pn_cacheop_stats.dcbf, (unsigned long long)pn_cacheop_stats.dcbi,
             (unsigned long long)pn_cacheop_stats.icbi);
-    fprintf(stderr, "dsp: %llu listas de audio AX\n", (unsigned long long)hw_dsp_lists());
+    fprintf(stderr, "dsp: %llu listas de audio AX (%llu mezcladas, %llu muestras de voces)\n",
+            (unsigned long long)hw_dsp_lists(), (unsigned long long)ax_stats()->lists,
+            (unsigned long long)ax_stats()->samples);
     fprintf(stderr, "gather pipe: sync %llu, mmio %llu, latencia %llu, entregas %llu\n",
             (unsigned long long)pn_gp_stats.sync, (unsigned long long)pn_gp_stats.mmio,
             (unsigned long long)pn_gp_stats.latency, (unsigned long long)pn_gp_stats.flushes);

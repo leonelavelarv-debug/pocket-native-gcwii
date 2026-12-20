@@ -41,6 +41,28 @@ int main(void) {
         CHECK(hle_decode_cb_slot(0x80003000u, &base, &stride));
         CHECK(base == 0x80580000u - 0x1234u + 0x6C0u && stride == 0x750u);
     }
+    /* control_mpls_callback salta a on_0x54..57 (m_ex[canal].field_0x5X = true):
+     * de ahí salen dPad::ex_c::m_ex y su tamaño (calibración simulada, 0.2.38) */
+    {
+        for (unsigned k = 0; k < 4; k++) {
+            uint32_t at = 0x80004000u + 4u * k, to = 0x80004100u + 0x40u * k;
+            uint32_t br = 0x48000000u | ((to - at) & 0x03FFFFFCu);
+            static const uint32_t body[] = {0x1C0322DC, 0x3C808059, 0x38847A80, 0x38A00001, 0x7C840214, 0, 0x4E800020};
+            uint32_t words[8] = {br};
+            for (unsigned i = 0; i < 7; i++) {
+                uint32_t w = i == 5 ? 0x98A40054u + k : body[i]; /* stb r5,0x54+k(r4) */
+                uint8_t* p = pn_host(to + 4u * i);
+                p[0] = (uint8_t)(w >> 24); p[1] = (uint8_t)(w >> 16); p[2] = (uint8_t)(w >> 8); p[3] = (uint8_t)w;
+            }
+            uint8_t* p = pn_host(at);
+            p[0] = (uint8_t)(words[0] >> 24); p[1] = (uint8_t)(words[0] >> 16); p[2] = (uint8_t)(words[0] >> 8); p[3] = (uint8_t)words[0];
+        }
+        uint8_t* p = pn_host(0x80004010u);
+        p[0] = 0x4E; p[1] = 0x80; p[2] = 0x00; p[3] = 0x20;
+        uint32_t base = 0, stride = 0;
+        CHECK(hle_find_ex_array(0x80004000u, &base, &stride));
+        CHECK(base == 0x80597A80u && stride == 0x22DCu);
+    }
     const uint64_t FRAME = 1012500u; /* 1/60 s de timebase de Wii (60.75 MHz) */
     c.timebase = FRAME;
     const uint32_t S = 0x90200000u, RES = 0x90201000u, TYPE = 0x90201004u;

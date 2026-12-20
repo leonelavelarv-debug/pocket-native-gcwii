@@ -17,6 +17,7 @@
 #include "../cpu/pn_gp.h"
 #include "../cpu/pn_run.h"
 #include "../wii/ios.h"
+#include "ax.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -72,6 +73,8 @@ static uint64_t dec_deadline(void) {
 
 static int main_ram_ok(uint32_t a, uint32_t n);
 unsigned long long pn_lc_dma_count;
+unsigned long long pn_lc_dma_in, pn_lc_dma_out_n; /* por dirección; out_n y lo/hi se ponen a 0 desde fuera */
+uint32_t pn_lc_dma_lo, pn_lc_dma_hi;
 static u32 spr_read(CPUState* c, u16 spr, u32 cia) {
     (void)cia;
     if (spr == 22) return dec_at(current_cycles(c));
@@ -102,8 +105,13 @@ static void spr_write(CPUState* c, u16 spr, u32 v, u32 cia) {
         if (!blocks) blocks = 128;
         uint32_t n = blocks * 32u, lcc = lc & PN_CANON_MASK;
         if (lcc >= PN_L2C_BASE && lcc - PN_L2C_BASE + n <= PN_L2C_SIZE && main_ram_ok(mem, n)) {
-            if (v & 0x10u) memcpy(pn_host(lc), pn_host(mem), n); /* LD: RAM -> caché */
-            else memcpy(pn_host(mem), pn_host(lc), n);
+            if (v & 0x10u) { memcpy(pn_host(lc), pn_host(mem), n); pn_lc_dma_in++; } /* LD: RAM -> caché */
+            else {
+                memcpy(pn_host(mem), pn_host(lc), n);
+                uint32_t m = mem & 0x3FFFFFFFu;
+                if (!pn_lc_dma_out_n++ || m < pn_lc_dma_lo) pn_lc_dma_lo = m;
+                if (m + n > pn_lc_dma_hi) pn_lc_dma_hi = m + n;
+            }
             pn_lc_dma_count++;
         }
         v &= ~2u; /* terminada al instante: DMA_T a cero */
@@ -404,7 +412,7 @@ static void aram_dma(void) {
     if (cr & 0x40) hw_raise(PI_INT_DSP);
 }
 
-/* ---- DSP: arranque de tareas y ucode AX, sin mezcla ------------------------------
+/* ---- DSP: arranque de tareas y ucode AX ------------------------------------------
  * El gestor de tareas del SDK (DSPAddTask) arranca un microcódigo con el
  * protocolo del ROM del DSP: correos 0x80F3xxxx + valor, el último 0xD001 con
  * el vector de inicio. El ucode responde DSP_INIT (0xDCD10000) con
@@ -412,12 +420,13 @@ static void aram_dma(void) {
  * Skyward Sword giraba para siempre en __AXOutInitDSP. Después, en cada cuadro
  * de audio el SDK manda 0xBABExxxx (tamaño) y la dirección de la lista de
  * órdenes; el ucode contesta DSP_YIELD y luego DSP_RESUME a 0xCDD10000.
- * Mismo protocolo que la HLE de Dolphin (ROMUCode/AXUCode). La lista no se
- * ejecuta todavía: silencio. */
+ * Mismo protocolo que la HLE de Dolphin (ROMUCode/AXUCode). En Wii la lista
+ * se ejecuta en ax.c (0.2.38); en GameCube todavía no: silencio. */
 enum { DSPS_ROM, DSPS_AX_SIZE, DSPS_AX_ADDR, DSPS_AX_TASK };
 static int dsp_state;
 static uint32_t dsp_rom_param;
 static uint64_t dsp_cmdlists;
+static uint32_t dsp_list_words;
 
 uint64_t hw_dsp_lists(void) { return dsp_cmdlists; }
 void hw_debug(uint32_t* pi_mask, uint32_t* pi_cause_now, uint32_t* pe_sr, uint64_t* finishes, uint64_t* idle_blocked) {
@@ -456,11 +465,12 @@ static void dsp_cpu_mail(uint32_t m) {
         }
         break;
     case DSPS_AX_SIZE:
-        if ((m & 0xFFFF0000u) == 0xBABE0000u) dsp_state = DSPS_AX_ADDR;
+        if ((m & 0xFFFF0000u) == 0xBABE0000u) { dsp_state = DSPS_AX_ADDR; dsp_list_words = m & 0xFFFFu; }
         else dsp_task_mail(m);
         break;
     case DSPS_AX_ADDR:
         dsp_cmdlists++;
+        if (cfg.wii) (void)ax_run_list(m, dsp_list_words); /* mezcla AX (0.2.38) */
         dsp_state = DSPS_AX_TASK;
         dsp_send_irq(0xDCD10002u); /* DSP_YIELD: lista terminada */
         break;
@@ -735,6 +745,7 @@ uint64_t hw_fifo_dl_bytes(void) { return fifo_dl_bytes; }
 
 void hw_init(const PnHwConfig* c, CPUState* ctx) {
     cfg = *c;
+    ax_reset();
     if (cfg.cpu_hz <= 0) cfg.cpu_hz = cfg.wii ? 729000000.0 : 486000000.0;
     cpu = ctx;
     memset(regs, 0, sizeof regs);

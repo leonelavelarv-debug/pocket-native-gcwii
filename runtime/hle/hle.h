@@ -19,6 +19,9 @@ enum { HLE_RELS_MISSING = -1, HLE_RELS_BAD = -2, HLE_RELS_NOMAP = -3 };
 int hle_load_rels(const char* path);
 /* Para las pruebas: dónde guarda KPADSetControlMplsCallback la retrollamada. */
 int hle_decode_cb_slot(uint32_t f, uint32_t* base, uint32_t* stride);
+/* Desde control_mpls_callback (cb) encuentra dPad::ex_c::m_ex: base del canal 0
+ * y tamaño de cada elemento. 0 si no se reconoce. */
+int hle_find_ex_array(uint32_t cb, uint32_t* base, uint32_t* stride);
 
 /* Lo llama el código generado (parche 0002 de DolRecomp). */
 int dolrecomp_host_hook(CPUState* ctx, u32 pc);

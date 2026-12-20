@@ -12,7 +12,7 @@ para 3DS: todo lo pesado en la PC, solo lo indispensable en la consola.
 
 > No trae código, datos ni shaders de Nintendo. Necesitas tu propio disco.
 
-## Estado (0.2.37)
+## Estado (0.2.38)
 
 Base completa y probada en la PC; **todavía sin juego comercial arrancado**.
 Ver [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -29,7 +29,7 @@ Ver [docs/ROADMAP.md](docs/ROADMAP.md).
 | Tercera auditoría (instrucciones de caché, integridad del kit, RELs, NAND, paletas, concurrencia) | ✅ 0.2.6 ([detalle](docs/AUDITORIA-0.2.6.md)) |
 | Cuarta auditoría (registros, temporizador, guardados, despacho, ganchos y texturas) | [Correcciones y actualización](docs/CORRECCIONES-AUDITORIA-4.md) |
 | Zelda Skyward Sword (SOUP01): perfil, controles, búsqueda de funciones | ✅ listo para la primera prueba |
-| Audio (AX) | ⏳ fase 3 |
+| Audio (AX de Wii en HLE: voces ADPCM/PCM, mezcla principal; sin reverberación) | ✅ 0.2.38 (primera versión) |
 
 ## Por qué es rápido en la H700
 

@@ -77,7 +77,7 @@ endif()
 
 # hw.c define pn_mmio_* y los eventos: va aparte para que las pruebas puedan
 # usar sus propios registros falsos
-add_library(pn_hw STATIC runtime/hw/hw.c runtime/wii/ios.c)
+add_library(pn_hw STATIC runtime/hw/hw.c runtime/hw/ax.c runtime/wii/ios.c)
 target_compile_options(pn_hw PRIVATE ${PN_RUNTIME_NOSPLIT})
 target_link_libraries(pn_hw PUBLIC pn_core)
 

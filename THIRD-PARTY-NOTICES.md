@@ -44,6 +44,9 @@ las estructuras KPADStatus y OSModuleHeader siguen sus encabezados.
 https://github.com/dolphin-emu/dolphin. `kit/fetch-deps.sh` baja
 `Data/Sys/totaldb.dsy` (base de firmas del SDK) a `third_party/`; no viene en
 este repositorio. `pnwii.py` reimplementa su suma de firmas para leerla.
+`runtime/hw/ax.c` sigue la distribución de los bloques de parámetros y de las
+listas de órdenes del ucode AXWii de su HLE del DSP (AXWii.cpp, AXVoice.h,
+AXStructs.h), reescrita en C.
 
 ## NWiiRecomp — no usado
 Su licencia (no comercial, con restricciones heredables) es incompatible con
