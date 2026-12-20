@@ -2,6 +2,7 @@
  * Pocket Native GC/Wii — GPL-3.0-or-later. */
 #ifndef PN_GX_GLES_H
 #define PN_GX_GLES_H
+#include <stdint.h>
 
 #include "gx.h"
 
@@ -24,6 +25,10 @@ const GxBackend* gx_gles_backend(void);
 void gx_gles_shutdown(void);
 /* texturas I8 grandes usadas desde la última llamada (planos de vídeo THP) */
 void gx_debug_textures(char* out, size_t cap);
+/* ns del hilo de la GPU desde la última llamada: subir y dibujar lotes, preparar
+ * estado (programa, texturas), copias del EFB a textura, copia a pantalla (con el
+ * intercambio de búferes); binds = cambios de estado (lotes nuevos) */
+void gx_debug_times(uint64_t* flush, uint64_t* bind, uint64_t* copy, uint64_t* present, unsigned* binds);
 /* Compila los programas de la lista de precarga (pantalla de carga). */
 int gx_gles_precache(void (*progress)(int done, int total));
 

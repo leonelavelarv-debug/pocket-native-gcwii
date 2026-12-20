@@ -21,6 +21,13 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.41: con 0.2.40 ¡el vídeo de la intro se ve (los trazos del pergamino avanzan) y el
+  audio mezcla sin errores (cadena rota 0, no cuadran 0, pico hasta 24830)! Pero todo va lento:
+  VI a 9-11 por segundo (de 50) en el vídeo y el título. En el vídeo manda la CPU (decodificar
+  el THP: cpu dormida 8 %); en el título manda el hilo de la GPU (80 %, ~28 000 dibujos por
+  cuadro: la isla de Skyloft en 3D detrás del menú). Nueva línea "gpu en %:" que reparte ese
+  tiempo (leer FIFO y vértices, estado, lotes GL, copias del EFB, pantalla) para saber qué
+  optimizar; el rastro de cuadros también en el 1500 y el 2500.
 - [x] 0.2.40: la prueba de 0.2.39 dio:
   - ¡calibración de MotionPlus terminada! (m_ex encontrado por el byte que cambia la retrollamada)
   - audio: todas las voces activas cuadraban solo con la variante B (sin actualizaciones) y

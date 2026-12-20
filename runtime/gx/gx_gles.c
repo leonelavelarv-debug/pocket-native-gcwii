@@ -691,6 +691,21 @@ static void apply_viewport_scissor(void) {
     glScissor((GLint)(x0 * s), (GLint)(y0 * s), (GLsizei)((x1 > x0 ? x1 - x0 : 0) * s), (GLsizei)((y1 > y0 ? y1 - y0 : 0) * s));
 }
 
+/* ---- tiempos del hilo de la GPU (0.2.41): dónde se va el tiempo ----------------------- */
+#include <time.h>
+static uint64_t t_flush_ns, t_bind_ns, t_copy_ns, t_present_ns;
+static unsigned n_bind;
+static inline uint64_t gx_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+void gx_debug_times(uint64_t* flush, uint64_t* bind, uint64_t* copy, uint64_t* present, unsigned* binds) {
+    *flush = t_flush_ns; *bind = t_bind_ns; *copy = t_copy_ns; *present = t_present_ns; *binds = n_bind;
+    t_flush_ns = t_bind_ns = t_copy_ns = t_present_ns = 0;
+    n_bind = 0;
+}
+
 /* ---- lotes ------------------------------------------------------------------------ */
 enum { CLASS_TRIS, CLASS_LINES, CLASS_POINTS };
 /* Un lote acumula dibujos compatibles en RAM y se sube de una vez al
@@ -720,7 +735,14 @@ static void bind_attributes(const GxHostFormat* f, size_t base) {
     }
 }
 
+static void flush_batch_inner(void);
 static void flush_batch(void) {
+    if (!(batch.active && batch.indices && batch.vbytes)) { flush_batch_inner(); return; }
+    uint64_t t0 = gx_now();
+    flush_batch_inner();
+    t_flush_ns += gx_now() - t0;
+}
+static void flush_batch_inner(void) {
     if (batch.active && batch.indices && batch.vbytes) {
         size_t ib = (size_t)batch.indices * 2;
         void* v = stream_map(GL_ARRAY_BUFFER, vbo, VBO_SIZE, &vbo_pos, batch.vbytes);
@@ -832,7 +854,11 @@ static void gles_draw(const GxDraw* d) {
                ((size_t)batch.indices + nidx) * 2 <= IBO_SIZE;
     if (!join) {
         flush_batch();
-        if (!bind_state_for_draw(d)) return; /* sin programa: este dibujo no se hace */
+        uint64_t tb = gx_now();
+        int ok = bind_state_for_draw(d);
+        t_bind_ns += gx_now() - tb;
+        n_bind++;
+        if (!ok) return; /* sin programa: este dibujo no se hace */
         batch.active = 1;
         batch.cls = cls;
         batch.fmt = *d->fmt;
@@ -912,15 +938,23 @@ static void present_xfb(int sx, int sy, int sw, int sh) {
     pn_gpu_stats.frames++;
     gx.dirty |= GX_DIRTY_SCISSOR | GX_DIRTY_VIEWPORT;
     unsigned nf = (unsigned)pn_gpu_stats.frames + 1u;
-    ftrace_on = nf == 1000u || nf == 2000u || nf == 3000u || nf == 4000u;
+    ftrace_on = nf == 1000u || nf == 1500u || nf == 2000u || nf == 2500u || nf == 3000u || nf == 4000u;
     ftrace_len = 0;
     ftrace[0] = 0;
     ftrace_draws0 = pn_gpu_stats.draws;
     ftrace_last_use = 0;
 }
 
+static void gles_efb_copy_inner(void);
 static void gles_efb_copy(void) {
     flush_batch();
+    uint64_t t0 = gx_now();
+    int xfb = GX_BITS(gx.bp[0x52], 14, 1);
+    gles_efb_copy_inner();
+    uint64_t dt = gx_now() - t0;
+    if (xfb) t_present_ns += dt; else t_copy_ns += dt;
+}
+static void gles_efb_copy_inner(void) {
     uint32_t src = gx.bp[0x49], size = gx.bp[0x4A], trig = gx.bp[0x52];
     int sx = (int)GX_BITS(src, 0, 10), sy = (int)GX_BITS(src, 10, 10);
     int sw = (int)GX_BITS(size, 0, 10) + 1, sh = (int)GX_BITS(size, 10, 10) + 1;

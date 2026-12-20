@@ -464,9 +464,18 @@ static void heartbeat(void) {
             prof_pc[bi].n = 0;
         }
         top[at] = 0;
+        uint64_t tf, tb, tc, tp;
+        unsigned nb;
+        gx_debug_times(&tf, &tb, &tc, &tp, &nb);
+        uint64_t trest = prof_gpu_ns > tf + tb + tc + tp ? prof_gpu_ns - tf - tb - tc - tp : 0;
         fprintf(stderr, "  perfil: cpu dormida %llu%% | gpu %llu%% (intercambio %llu%%) | pc:%s\n",
                 (unsigned long long)(prof_sleep_ns * 100 / span), (unsigned long long)(prof_gpu_ns * 100 / span),
                 (unsigned long long)(prof_swap_ns * 100 / span), top);
+        fprintf(stderr, "  gpu en %%: leer FIFO y vértices %llu | estado %llu (%u cambios) | lotes GL %llu | copias EFB %llu"
+                        " | a pantalla %llu\n",
+                (unsigned long long)(trest * 100 / span), (unsigned long long)(tb * 100 / span), nb,
+                (unsigned long long)(tf * 100 / span), (unsigned long long)(tc * 100 / span),
+                (unsigned long long)(tp * 100 / span));
         prof_sleep_ns = prof_gpu_ns = prof_swap_ns = 0;
         memset(prof_pc, 0, sizeof prof_pc);
         prof_samples = 0;
