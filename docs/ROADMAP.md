@@ -21,6 +21,10 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.37: ¡SOUP01 llega a la calibración de MotionPlus, el título, el vídeo de introducción,
+  la selección de archivo y el teclado para el nombre! El vídeo (THP) salía como un rectángulo
+  verde: el decodificador deja cada cuadro en la caché bloqueada y lo copia a la RAM con el DMA de
+  DMA_U/DMA_L (SPR 922/923), que no se hacía; ahora sí (carga y guardado, prueba en test_hw_wii)
 - [x] 0.2.36: con 0.2.35 el arranque tarda ~10 s, la copia de rels.arc termina y el juego carga
   Main2D, ObjectPack... pero se queda en negro con la máquina de estados de dPad en "activando
   MotionPlus": KPADEnableMpls nunca llama a la retrollamada de configuración (no hay Wiimote real).

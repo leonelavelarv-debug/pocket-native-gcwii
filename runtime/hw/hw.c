@@ -70,6 +70,8 @@ static uint64_t dec_deadline(void) {
     return dec_set_at + ((uint64_t)dec_value + 1u) * TB_DIV;
 }
 
+static int main_ram_ok(uint32_t a, uint32_t n);
+unsigned long long pn_lc_dma_count;
 static u32 spr_read(CPUState* c, u16 spr, u32 cia) {
     (void)cia;
     if (spr == 22) return dec_at(current_cycles(c));
@@ -88,6 +90,23 @@ static void spr_write(CPUState* c, u16 spr, u32 v, u32 cia) {
             last_slice -= c->downcount - left;
             c->downcount = left;
         }
+    }
+    if (spr == 923 && (v & 2u)) {
+        /* DMA de la caché bloqueada (DMA_U/DMA_L): LCStoreData/LCLoadData. El
+         * decodificador de THP (vídeos del juego) deja cada cuadro en la caché
+         * bloqueada y lo pasa a la RAM así; sin esto las texturas del vídeo
+         * quedaban a cero y se veía un rectángulo verde. */
+        uint32_t dmau = spr_store[922];
+        uint32_t lc = v & 0xFFFFFFE0u, mem = dmau & 0xFFFFFFE0u;
+        uint32_t blocks = ((dmau & 0x1Fu) << 2) | ((v >> 2) & 3u);
+        if (!blocks) blocks = 128;
+        uint32_t n = blocks * 32u, lcc = lc & PN_CANON_MASK;
+        if (lcc >= PN_L2C_BASE && lcc - PN_L2C_BASE + n <= PN_L2C_SIZE && main_ram_ok(mem, n)) {
+            if (v & 0x10u) memcpy(pn_host(lc), pn_host(mem), n); /* LD: RAM -> caché */
+            else memcpy(pn_host(mem), pn_host(lc), n);
+            pn_lc_dma_count++;
+        }
+        v &= ~2u; /* terminada al instante: DMA_T a cero */
     }
     spr_store[spr & 1023] = v;
 }

@@ -180,6 +180,20 @@ int main(void) {
         pn_w32(&cpu, 0xCD006C00u, aicr & ~0x01u);
     }
 
+    /* DMA de la caché bloqueada: 2 bloques de la RAM a 0xE0000100 y vuelta */
+    {
+        for (int i = 0; i < 64; i++) pn_host(0x80300000u)[i] = (uint8_t)(i + 3);
+        memset(pn_host(0xE0000100u), 0, 64);
+        cpu.spr_write(&cpu, 922, 0x80300000u | 0u, 0);                 /* DMA_U: RAM, LEN_U 0 */
+        cpu.spr_write(&cpu, 923, 0xE0000100u | 0x10u | (2u << 2) | 2u, 0); /* LD, 2 bloques, T */
+        CHECK(memcmp(pn_host(0xE0000100u), pn_host(0x80300000u), 64) == 0);
+        CHECK(!(cpu.spr_read(&cpu, 923, 0) & 2u));                      /* T a cero */
+        memset(pn_host(0x80310000u), 0, 64);
+        cpu.spr_write(&cpu, 922, 0x80310000u, 0);
+        cpu.spr_write(&cpu, 923, 0xE0000100u | (2u << 2) | 2u, 0);      /* store */
+        CHECK(memcmp(pn_host(0x80310000u), pn_host(0xE0000100u), 64) == 0);
+    }
+
     /* __OSInitAudioSystem (SDK de Wii): reset, dos DMA de ARAM esperando ARINT
      * y un correo al quitar HALT. Antes ARINT no llegaba: bucle infinito
      * (SOUP01 en 803A4958). */

@@ -63,6 +63,7 @@ const char* disc_game_id(void);
 void disc_close(void);
 uint32_t disc_tmd(void* dst, uint32_t max); /* TMD de la partición; bytes copiados */
 uint32_t disc_tmd_ios(void); /* IOS del TMD de la partición; 0 si no hay */
+extern unsigned long long pn_lc_dma_count; /* DMA de la caché bloqueada hechos */
 extern unsigned long long disc_reads, disc_bytes; /* lecturas del disco y bytes (diagnóstico) */
 int64_t disc_extent(uint64_t off); /* tamaño del archivo que empieza en off; -1 si no se sabe */
 

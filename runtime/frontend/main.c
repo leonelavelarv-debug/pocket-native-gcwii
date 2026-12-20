@@ -654,6 +654,7 @@ int main(int argc, char** argv) {
     if (audio_frames_dropped)
         fprintf(stderr, "audio: %llu de %llu cuadros descartados por cola llena\n",
                 (unsigned long long)audio_frames_dropped, (unsigned long long)audio_frames_in);
+    fprintf(stderr, "caché bloqueada: %llu DMA\n", pn_lc_dma_count);
     fprintf(stderr, "caché: dcbst %llu, dcbf %llu, dcbi %llu, icbi %llu\n", (unsigned long long)pn_cacheop_stats.dcbst,
             (unsigned long long)pn_cacheop_stats.dcbf, (unsigned long long)pn_cacheop_stats.dcbi,
             (unsigned long long)pn_cacheop_stats.icbi);
