@@ -686,7 +686,46 @@ static int handle(uint32_t a) {
                          cmd == 2 ? "close" : cmd == 3 ? "read" : cmd == 4 ? "write" : cmd == 5 ? "seek" : "?", k);
         }
     }
+    /* antes de atender: qué archivo es (close libera el descriptor) */
+    static unsigned nand_ops_left = 400;
+    char nwhat[200] = "";
+    if (nand_ops_left && fdn < 32 && (fds[fdn].kind == D_FILE || (fds[fdn].kind == D_FS && cmd == 6))) {
+        const char* host = fds[fdn].host;
+        size_t nl = strlen(nand);
+        const char* g = strncmp(host, nand, nl) == 0 ? host + nl : host;
+        if (fds[fdn].kind == D_FS) {
+            uint32_t ic = R32(a + 0x0C), in = R32(a + 0x10);
+            char p[80] = "";
+            if (ic == 3 || ic == 9 || ic == 5) guest_str(in + 6, p, 64);
+            else if (ic == 6 || ic == 7 || ic == 8) guest_str(in, p, 64);
+            if (ic != 2 && ic != 11 && ic != 13)
+                snprintf(nwhat, sizeof nwhat, "fs ioctl %u %s", (unsigned)ic, p);
+        } else if (cmd == 3 || cmd == 4)
+            snprintf(nwhat, sizeof nwhat, "%s %s 0x%X bytes en +0x%lX", cmd == 3 ? "lee" : "escribe", g,
+                     (unsigned)R32(a + 0x10), fds[fdn].f ? ftell(fds[fdn].f) : -1L);
+        else if (cmd == 5)
+            snprintf(nwhat, sizeof nwhat, "seek %s %d desde %u", g, (int)R32(a + 0x0C), (unsigned)R32(a + 0x10));
+        else if (cmd == 2)
+            snprintf(nwhat, sizeof nwhat, "cierra %s", g);
+        else if (cmd == 6)
+            snprintf(nwhat, sizeof nwhat, "ioctl %u %s", (unsigned)R32(a + 0x0C), g);
+    }
     int r = handle_req(a);
+    {
+        /* toda respuesta con error, aunque ya no se registren las peticiones */
+        static unsigned errs_left = 60;
+        int32_t res = (int32_t)R32(a + 4);
+        if (r && res < 0 && !trace_left && !nwhat[0] && errs_left) {
+            errs_left--;
+            fprintf(stderr, "ios: error %d en orden %u (fd %u, tipo %d, ioctl 0x%X)\n", (int)res, (unsigned)cmd,
+                    (unsigned)fdn, fdn < 32 ? fds[fdn].kind : -1, (unsigned)R32(a + 0x0C));
+        }
+    }
+    if (nwhat[0]) {
+        nand_ops_left--;
+        fprintf(stderr, "nand: %s -> %d\n", nwhat, r ? (int)(int32_t)R32(a + 4) : 0);
+        if (!nand_ops_left) fprintf(stderr, "nand: (no se registran más operaciones)\n");
+    }
     if (trace_left) {
         trace_left--;
         if (r) fprintf(stderr, "ios: %s fd %u -> %d\n", what, (unsigned)fdn, (int)(int32_t)R32(a + 4));

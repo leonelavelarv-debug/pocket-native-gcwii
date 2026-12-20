@@ -21,6 +21,11 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.30: la asignación de botones es correcta (A impresa = SDL b = A de Wii). Tras la
+  advertencia todos los hilos esperan y el disco no lee más; lo último fue abrir /tmp/rels.arc
+  en la NAND y leer rels.arc del disco (dDyl copia los módulos a la NAND). Registro de cada
+  operación de archivos de la NAND (lee/escribe/seek/cierra/crea/borra con su resultado, 400) y
+  de toda respuesta del IOS con error
 - [x] 0.2.29: tras la advertencia de la correa SOUP01 dibuja solo 2 primitivas por cuadro (el
   fundido a negro) y casi todo el CPU está en el hilo ocioso: la carga del título no termina.
   Diagnóstico: cada archivo del disco que se lee (`disco:`), cada archivo de la NAND que se abre
