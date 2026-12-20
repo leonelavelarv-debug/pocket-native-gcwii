@@ -597,6 +597,7 @@ int main(int argc, char** argv) {
             fclose(tf);
             if (trace_after_nand) {
                 pn_trace_wait_arm();
+                pn_trace_set_max(1500);
                 ios_on_nand_write = pn_trace_arm;
                 fprintf(stderr, "rastreo: espera a la primera escritura en la NAND\n");
             }

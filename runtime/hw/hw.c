@@ -170,7 +170,20 @@ static uint64_t fifo_dl_bytes; /* bytes de listas de dibujo guardados en RAM */
 static int idle_pending;
 static uint64_t pe_finishes, idle_blocked_count;
 void pn_events_idle(CPUState* ctx) { (void)ctx; idle_pending = 1; }
-static unsigned ai_stream_rate(void);
+/* Contador de muestras del AI (0x6C08): incrementos discretos. Un cambio de
+ * frecuencia (AICR.AISFR) vale desde el incremento siguiente al ya previsto,
+ * como en la consola: __AI_SRC_INIT cambia de 32 a 48 kHz justo tras un
+ * incremento y espera que el siguiente llegue a los ~31.5 us (bound_32KHz).
+ * Antes el contador era ciclos*frecuencia y saltaba al cambiar de
+ * frecuencia: la medida salía ~0 y el SDK repetía ~30 s en cada arranque. */
+static uint32_t scnt_base;
+static uint64_t scnt_next, scnt_period = 1;
+static void scnt_fold(int running) {
+    if (!running || cycles < scnt_next) return;
+    uint64_t k = (cycles - scnt_next) / scnt_period + 1u;
+    scnt_base += (uint32_t)k;
+    scnt_next += k * scnt_period;
+}
 static uint64_t next_event(void) {
     uint64_t next = next_vi;
     if (next_ai && next_ai < next) next = next_ai;
@@ -179,15 +192,10 @@ static uint64_t next_event(void) {
         if (at < next) next = at;
     }
     if (rd32(B_AI, 0x00) & 1) {
-        /* Con el contador de muestras andando (AICR.PSTAT), el siguiente
-         * incremento también es un evento. __AI_SRC_INIT espera en un bucle a
-         * que el contador cambie y mide con OSGetTime cuánto tardó: si el
-         * reloj saltaba hasta el siguiente VI, las medidas salían mal y lo
-         * repetía ~35 s en cada arranque de Skyward Sword. */
-        uint64_t hz = (uint64_t)cfg.cpu_hz, rate = ai_stream_rate();
-        uint64_t n = cycles * rate / hz;
-        uint64_t at = ((n + 1) * hz + rate - 1) / rate;
-        if (at > cycles && at < next) next = at;
+        /* Con el contador de muestras andando (AICR.PSTAT), su siguiente
+         * incremento es un evento: __AI_SRC_INIT espera en un bucle a que el
+         * contador cambie y mide el tiempo con OSGetTime. */
+        if (scnt_next > cycles && scnt_next < next) next = scnt_next;
     }
     return next;
 }
@@ -450,7 +458,6 @@ void hw_set_audio_sink(void (*sink)(const int16_t*, unsigned, unsigned)) { audio
  * bit 1 (AISFR) = tasa del streaming del disco: 1 = 48 kHz, 0 = 32 kHz
  * (como Dolphin y libogc; en 0.2.3 estaban al revés). */
 static unsigned ai_dma_rate(void) { return (rd32(B_AI, 0x00) & 0x40) ? 32000 : 48000; }
-static unsigned ai_stream_rate(void) { return (rd32(B_AI, 0x00) & 0x02) ? 48000 : 32000; }
 
 static void ai_dma_start(void) {
     uint32_t blocks = rd16(B_DSP, 0x36) & 0x7FFFu;
@@ -547,9 +554,9 @@ uint32_t pn_mmio_read(uint32_t ea, unsigned size) {
         if (off == 0x00) wr16(B_DSP, 0x00, rd16(B_DSP, 0x00) & 0x7FFF); /* el DSP siempre leyó lo nuestro */
         break;
     case B_AI:
-        if (off == 0x08) { /* contador de muestras */
-            unsigned rate = ai_stream_rate();
-            wr32(B_AI, 0x08, (rd32(B_AI, 0x00) & 1) ? (uint32_t)(cycles * rate / (uint64_t)cfg.cpu_hz) : 0);
+        if ((off & ~3u) == 0x08) { /* contador de muestras */
+            scnt_fold(rd32(B_AI, 0x00) & 1);
+            wr32(B_AI, 0x08, scnt_base);
         }
         break;
     default: break;
@@ -581,6 +588,20 @@ void pn_mmio_write(uint32_t ea, uint32_t v, unsigned size) {
     uint32_t now = rd32(b, aligned);
 
     switch (b) {
+    case B_AI:
+        if (aligned == 0x00) { /* AICR */
+            int was = (int)(before & 1u), is = (int)(now & 1u);
+            scnt_fold(was);
+            uint64_t period = (uint64_t)cfg.cpu_hz / ((now & 0x02u) ? 48000u : 32000u);
+            scnt_period = period ? period : 1u;
+            if (now & 0x20u) { /* SCRESET: a cero, y el bit no se queda puesto */
+                scnt_base = 0;
+                scnt_next = cycles + scnt_period;
+                wr32(B_AI, 0x00, now & ~0x20u);
+            }
+            if (!was && is) scnt_next = cycles + scnt_period; /* arranca */
+        }
+        break;
     case B_PI:
         if (aligned == 0x00) { /* escribir 1 borra RSW/ERROR */
             hw_lower(v & (PI_INT_RSW | PI_INT_ERROR));
@@ -702,6 +723,9 @@ void hw_init(const PnHwConfig* c, CPUState* ctx) {
     tb_offset = tb_last = 0;
     atomic_store(&pe_ev, 0);
     vi_period = (uint64_t)(cfg.cpu_hz / (cfg.pal ? 50.0 : 59.94));
+    scnt_base = 0;
+    scnt_next = 0;
+    scnt_period = 1;
     next_vi = vi_period;
     vi_frame_start = 0;
     vi_fired = 0;

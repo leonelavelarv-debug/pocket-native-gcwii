@@ -142,23 +142,42 @@ int main(void) {
         CHECK(cpu.timebase - tb1 <= 4000u / 12u + 1u);
     }
 
-    /* __AI_SRC_INIT: con AICR.PSTAT, el bucle que espera a que cambie el
-     * contador de muestras (0xCD006C08) salta solo hasta el siguiente
-     * incremento (48 kHz: ~15 k ciclos, ~1.3 k de timebase), no hasta el VI */
+    /* __AI_SRC_INIT (libogc/SDK): SCRESET + 32 kHz + PSTAT, esperar un
+     * incremento, pasar a 48 kHz y medir hasta el siguiente. Debe salir
+     * ~31.5 us (bound_32KHz +- 3 us), no ~0: el cambio de frecuencia vale
+     * desde el incremento siguiente. Y el bucle de espera solo salta hasta
+     * ese incremento, no hasta el VI. */
     {
         u32 aicr = pn_r32(&cpu, 0xCD006C00u);
-        pn_w32(&cpu, 0xCD006C00u, aicr | 0x03);                /* PSTAT, 48 kHz */
+        pn_w32(&cpu, 0xCD006C00u, aicr | 0x20);                      /* SCRESET */
+        pn_w32(&cpu, 0xCD006C00u, pn_r32(&cpu, 0xCD006C00u) & ~0x02u); /* 32 kHz */
+        pn_w32(&cpu, 0xCD006C00u, pn_r32(&cpu, 0xCD006C00u) | 0x01u);  /* PSTAT */
         u32 s0 = pn_r32(&cpu, 0xCD006C08u);
-        uint64_t tb0 = cpu.timebase;
-        cpu.downcount = 0;
-        (void)pn_events_slice();
-        cpu.downcount = 0;
-        pn_events_idle(&cpu);
-        pn_events_advance(&cpu);
+        int spins = 0;
+        while (pn_r32(&cpu, 0xCD006C08u) == s0 && spins++ < 100) {
+            cpu.downcount = 0;
+            (void)pn_events_slice();
+            cpu.downcount = 0;
+            pn_events_idle(&cpu);
+            pn_events_advance(&cpu);
+        }
+        CHECK(spins <= 2);
+        uint64_t t1 = cpu.timebase;
+        pn_w32(&cpu, 0xCD006C00u, pn_r32(&cpu, 0xCD006C00u) | 0x02u);  /* 48 kHz */
+        pn_w32(&cpu, 0xCD006C00u, pn_r32(&cpu, 0xCD006C00u) | 0x01u);
         u32 s1 = pn_r32(&cpu, 0xCD006C08u);
-        CHECK(s1 == s0 + 1u || s1 == s0 + 2u);
-        CHECK(cpu.timebase - tb0 < 4000u);
-        pn_w32(&cpu, 0xCD006C00u, aicr);
+        spins = 0;
+        while (pn_r32(&cpu, 0xCD006C08u) == s1 && spins++ < 100) {
+            cpu.downcount = 0;
+            (void)pn_events_slice();
+            cpu.downcount = 0;
+            pn_events_idle(&cpu);
+            pn_events_advance(&cpu);
+        }
+        uint64_t us = (cpu.timebase - t1) * 1000000u / (729000000u / 12u);
+        CHECK(spins <= 2);
+        CHECK(us >= 29u && us <= 34u);
+        pn_w32(&cpu, 0xCD006C00u, aicr & ~0x01u);
     }
 
     /* __OSInitAudioSystem (SDK de Wii): reset, dos DMA de ARAM esperando ARINT

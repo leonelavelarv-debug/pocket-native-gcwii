@@ -21,6 +21,13 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.35: el arreglo del AI de 0.2.34 no bastaba (y frenaba el reloj): el contador de
+  muestras era ciclos×frecuencia y saltaba al cambiar AISFR, así que __AI_SRC_INIT medía ~0 en vez
+  de ~31.5 us y repetía. Ahora es un contador con incrementos discretos: SCRESET lo pone a cero,
+  PSTAT lo arranca, y un cambio de frecuencia vale desde el incremento ya previsto (prueba de la
+  secuencia de libogc en test_hw_wii). El rastreo de dDyl mostró que en la tercera vuelta
+  DVDReadAsync devuelve 1 pero la biblioteca DVD no manda nada al IOS: rastreo en espera con
+  1500 líneas para seguir también la biblioteca DVD
 - [x] 0.2.34: el arranque pasaba ~35 s sin cuadros en __AI_SRC_INIT (AIInit): espera a que cambie
   el contador de muestras del AI y mide con OSGetTime; el salto de reloj del bucle ocioso llegaba
   hasta el siguiente VI y las medidas nunca cuadraban. Con AICR.PSTAT, el siguiente incremento
