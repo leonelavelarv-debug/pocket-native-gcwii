@@ -65,9 +65,20 @@ static void update_irq(void) {
  * acuse de Y1 y el borrado de la bandera del manejador, quedaba esperando
  * para siempre (dos peticiones asíncronas seguidas, como la copia de
  * rels.arc a la NAND de Skyward Sword). */
+static unsigned long long ipc_x1, ipc_delivered, ipc_raised, ipc_cleared;
+/* registro detallado de los registros de IPC durante la copia de rels.arc */
+static unsigned ipc_focus;
 static void ipc_level(void) {
+    uint32_t before = irq_flag;
     if (((ctrl & Y1) && (ctrl & IY1)) || ((ctrl & Y2) && (ctrl & IY2))) irq_flag |= IRQ_IPC;
+    if ((irq_flag & IRQ_IPC) && !(before & IRQ_IPC)) ipc_raised++;
     update_irq();
+}
+void ios_debug_line(char* out, size_t n) {
+    snprintf(out, n, "ipc: ctrl %02X bandera %X máscara %X | cola %d en vuelo %d | órdenes %llu entregas %llu"
+                     " interrupciones %llu borradas %llu",
+             (unsigned)ctrl, (unsigned)irq_flag, (unsigned)irq_mask, q_count, reply_in_flight, ipc_x1, ipc_delivered,
+             ipc_raised, ipc_cleared);
 }
 int ios_irq_pending(void) { return (irq_flag & irq_mask & IRQ_IPC) != 0; }
 
@@ -731,6 +742,10 @@ static int handle(uint32_t a) {
                     (unsigned)fdn, fdn < 32 ? fds[fdn].kind : -1, (unsigned)R32(a + 0x0C));
         }
     }
+    if (nwhat[0] && !strncmp(nwhat, "escribe", 7)) {
+        static int armed;
+        if (!armed) { armed = 1; ipc_focus = 300; }
+    }
     if (nwhat[0]) {
         nand_ops_left--;
         fprintf(stderr, "nand: %s -> %d\n", nwhat, r ? (int)(int32_t)R32(a + 4) : 0);
@@ -903,7 +918,15 @@ int ios_busy(void) { return q_count || reply_in_flight || (bt_ev_count && bt_int
 
 int ios_tick(void) {
     bt_flush();
-    if (!reply_in_flight && q_count && !(ctrl & Y1)) {
+    /* como Dolphin (IsReady): la siguiente respuesta solo sale cuando el PPC
+     * terminó con la anterior y con el acuse (Y1, Y2 y la bandera limpios) */
+    if (!reply_in_flight && q_count && !(ctrl & (Y1 | Y2)) && !(irq_flag & IRQ_IPC)) {
+        ipc_delivered++;
+        if (ipc_focus) {
+            ipc_focus--;
+            fprintf(stderr, "ipc: entrega %08X (orden %u, resultado %d)\n", (unsigned)replies[q_head],
+                    (unsigned)R32(replies[q_head] + 8), (int)(int32_t)R32(replies[q_head] + 4));
+        }
         armmsg = replies[q_head];
         q_head = (q_head + 1) % QCAP;
         q_count--;
@@ -938,6 +961,12 @@ void ios_hw_write(unsigned off, uint32_t value, unsigned size) {
     switch (off) {
     case 0x00: ppcmsg = value; break;
     case 0x04: {
+        if (ipc_focus) {
+            ipc_focus--;
+            fprintf(stderr, "ipc: ctrl <- %02X (antes %02X, bandera %X, cola %d)\n", (unsigned)value, (unsigned)ctrl,
+                    (unsigned)irq_flag, q_count);
+        }
+        if (value & X1) ipc_x1++;
         if (value & Y1) { ctrl &= ~(uint32_t)Y1; reply_in_flight = 0; }
         if (value & Y2) ctrl &= ~(uint32_t)Y2;
         ctrl = (ctrl & ~(uint32_t)(IY1 | IY2)) | (value & (IY1 | IY2));
@@ -950,7 +979,16 @@ void ios_hw_write(unsigned off, uint32_t value, unsigned size) {
         ipc_level();
         break;
     }
-    case 0x30: irq_flag &= ~value; ipc_level(); break;
+    case 0x30:
+        if (value & irq_flag & IRQ_IPC) ipc_cleared++;
+        irq_flag &= ~value;
+        ipc_level();
+        if (ipc_focus) {
+            ipc_focus--;
+            fprintf(stderr, "ipc: bandera <- borrar %08X (queda %X, ctrl %02X)\n", (unsigned)value, (unsigned)irq_flag,
+                    (unsigned)ctrl);
+        }
+        break;
     case 0x34: irq_mask = value; ipc_level(); break;
     default: hw_regs[(off & 0x3FF) / 4] = value; break;
     }

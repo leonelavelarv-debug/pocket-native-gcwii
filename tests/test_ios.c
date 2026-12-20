@@ -124,8 +124,8 @@ int main(void) {
     ios_init("/tmp/pn_nand", "SOUP01", 4);
 
     /* Dos peticiones asíncronas seguidas: la segunda respuesta llega entre el
-     * acuse de Y1 y el borrado de la bandera del manejador. La interrupción es
-     * de nivel: tiene que seguir pendiente, o el juego espera para siempre. */
+     * acuse de Y1 y el borrado de la bandera del manejador: no debe perderse.
+     * Se entrega después del borrado, y la interrupción es de nivel. */
     {
         const uint32_t A = 0x10100100u, B = 0x10100200u;
         put_str(0x10105400u, "/dev/fs");
@@ -142,11 +142,17 @@ int main(void) {
         ios_tick();
         CHECK(ios_hw_read(0x08, 4) == A && ios_irq_pending());
         ios_hw_write(0x04, 0x34 | 8, 4);       /* el manejador reconoce Y1 + X2 */
-        ios_tick();                            /* ...y aquí llega la de B */
+        ios_tick();                            /* bandera aún puesta: B espera (como Dolphin) */
+        CHECK(ios_hw_read(0x08, 4) == A);
         ios_hw_write(0x30, 0x40000000u, 4);    /* el manejador borra la bandera */
+        CHECK(!ios_irq_pending());
+        ios_tick();                            /* ahora sí llega B, con su interrupción */
         CHECK(ios_hw_read(0x08, 4) == B);
-        CHECK(ios_irq_pending());              /* Y1 de B sigue sin atender */
+        CHECK(ios_irq_pending());
         CHECK(raised & PI_INT_WII_IPC);
+        /* nivel: si el PPC borra la bandera sin reconocer Y1, vuelve a encenderse */
+        ios_hw_write(0x30, 0x40000000u, 4);
+        CHECK(ios_irq_pending());
         ios_hw_write(0x04, 0x34 | 8, 4);
         ios_hw_write(0x30, 0x40000000u, 4);
         CHECK(!ios_irq_pending());

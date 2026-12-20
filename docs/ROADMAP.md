@@ -21,6 +21,11 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.32: con 0.2.31 la copia de rels.arc sigue parándose tras dos escrituras (secuenciales:
+  lectura de disco, escritura, lectura, escritura) y el juego bajó a ~6 cuadros/s. Entrega de
+  respuestas como Dolphin (IsReady): solo con Y1, Y2 y la bandera de IPC limpios. Latido con el
+  estado de IPC (ctrl, bandera, cola, órdenes, entregas, interrupciones) y los saltos de reloj
+  impedidos; registro detallado de los registros de IPC desde la primera escritura en la NAND
 - [x] 0.2.31: la copia de rels.arc a la NAND se paraba tras dos escrituras asíncronas de 256 KiB
   (ambas correctas). La interrupción de IPC era de flanco: si la segunda respuesta llegaba entre el
   acuse de Y1 y el borrado de la bandera en el manejador del SDK, nadie la atendía y el hilo de

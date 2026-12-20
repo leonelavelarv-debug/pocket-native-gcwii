@@ -390,6 +390,13 @@ static void heartbeat(void) {
         static unsigned long long r0, b0;
         unsigned long long r = disc_reads, b = disc_bytes;
         fprintf(stderr, "  disco: lecturas %llu (+%llu) | %llu KiB (+%llu)\n", r, r - r0, b >> 10, (b - b0) >> 10);
+        if (wii_mode) {
+            char ipc_line[256];
+            ios_debug_line(ipc_line, sizeof ipc_line);
+            uint32_t m, c, sr; uint64_t fin, blocked;
+            hw_debug(&m, &c, &sr, &fin, &blocked);
+            fprintf(stderr, "  %s | saltos impedidos %llu\n", ipc_line, (unsigned long long)blocked);
+        }
         r0 = r; b0 = b;
         /* casi nada que dibujar (pantalla negra, carga): a qué espera cada hilo */
         if (frames_iv && draws_iv < frames_iv * 4u) {
