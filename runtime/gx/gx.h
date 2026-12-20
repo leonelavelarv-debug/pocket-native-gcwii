@@ -123,6 +123,10 @@ const GxHostFormat* gx_host_format(unsigned vat);
 size_t gx_decode_vertices(unsigned vat, const uint8_t* src, unsigned count, uint8_t* dst);
 /* 0.2.43: tiempo de leer vértices medido en 1 de cada 16 dibujos (y cuántos) */
 extern uint64_t gx_vtx_sampled_ns, gx_vtx_sampled_calls;
+/* 0.2.45: lectura por columnas (rápida) o la de siempre (NBT con tres índices) */
+extern uint64_t gx_vtx_fast_calls, gx_vtx_slow_calls;
+/* la lectura de siempre, para comparar en las pruebas */
+size_t gx_decode_vertices_slow(unsigned vat, const uint8_t* src, unsigned count, uint8_t* dst);
 
 /* Memoria del invitado para arrays indexados y listas (la da runtime/cpu). */
 const uint8_t* gx_guest_ptr(uint32_t address);

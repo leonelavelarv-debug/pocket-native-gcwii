@@ -37,6 +37,28 @@ if(PN_TARGET STREQUAL "h700")
 endif()
 add_compile_options(-Wall ${PN_FLAGS})
 
+# ---- optimización guiada por perfil (0.2.45, kit/build-game.sh --pgo-generar / --pgo-usar)
+# generar: binario con contadores; al salir del juego escribe los .gcda donde
+#   diga GCOV_PREFIX (run.sh: data/<ID>/perfil). Más lento: solo para medir.
+# usar: compila con ese perfil. Sin partir funciones ni reordenarlas entre
+#   secciones (.text.hot/.text.unlikely): el código del juego pasa de 128 MiB y
+#   un bl entre secciones lejanas no llega (ver PN_RUNTIME_NOSPLIT abajo). Queda
+#   lo demás: orden de bloques dentro de cada función, saltos, inlining y
+#   registros según lo que de verdad se ejecuta.
+set(PN_PGO "" CACHE STRING "vacío | generar | usar")
+set(PN_PGO_DIR "/pgo" CACHE PATH "carpeta de los .gcda")
+if(PN_PGO STREQUAL "generar")
+  add_compile_options(-fprofile-generate=${PN_PGO_DIR} -fprofile-update=single)
+  add_link_options(-fprofile-generate=${PN_PGO_DIR})
+  add_compile_definitions(PN_PGO_GENERATE=1)
+elseif(PN_PGO STREQUAL "usar")
+  add_compile_options(-fprofile-use=${PN_PGO_DIR} -fprofile-partial-training -fprofile-correction
+                      -Wno-missing-profile -Wno-coverage-mismatch
+                      -fno-reorder-functions -fno-reorder-blocks-and-partition)
+elseif(NOT PN_PGO STREQUAL "")
+  message(FATAL_ERROR "PN_PGO: '${PN_PGO}' no vale (vacío, generar o usar)")
+endif()
+
 # El código del juego pasa de 128 MiB y en el enlace queda ENTRE las secciones
 # .text.startup/.text.unlikely y el .text del runtime. Un "bl" de AArch64 sólo
 # llega a +-128 MiB y GNU ld no pone puentes (veneers) para las llamadas a
@@ -184,6 +206,10 @@ if(PN_BUILD_TESTS)
   target_compile_options(test_run PRIVATE -Wno-unused)
   target_link_libraries(test_run PRIVATE pn_core)
   add_test(NAME run COMMAND test_run)
+
+  add_executable(test_vtx_fast tests/test_vtx_fast.c)
+  target_link_libraries(test_vtx_fast PRIVATE pn_core)
+  add_test(NAME vtx_fast COMMAND test_vtx_fast)
 
   add_executable(test_gx tests/test_gx.c)
   target_link_libraries(test_gx PRIVATE pn_core)

@@ -13,3 +13,4 @@ titles/*/misses.txt
 third_party/totaldb.dsy
 third_party/dolphin-sys/
 __pycache__/
+pgo/

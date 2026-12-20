@@ -32,6 +32,9 @@ void gx_debug_textures(char* out, size_t cap);
 void gx_debug_times(uint64_t* flush, uint64_t* bind, uint64_t* copy, uint64_t* present, unsigned* binds);
 /* veces que el búfer persistente tuvo que esperar a la GPU desde la última llamada */
 uint64_t gx_debug_ring_waits(void);
+/* pruebas (0.2.46): textura GL de la copia del EFB en addr (0 si no hay) y cómo lee el destino */
+unsigned gx_gles_debug_copy_texture(uint32_t addr);
+int gx_gles_debug_fetch_mode(void);
 /* 0.2.43: tiempo solo en glDraw*, tiempo en uniformes y cuántos se subieron o eran iguales */
 void gx_debug_times2(uint64_t* draw, uint64_t* ubo, unsigned* ubo_up, unsigned* ubo_same);
 /* Compila los programas de la lista de precarga (pantalla de carga). */
@@ -50,6 +53,12 @@ typedef struct PnGpuStats {
     unsigned program_table_flushes;  /* veces que la tabla de programas se llenó y se vació */
     unsigned draws_without_program;  /* dibujos omitidos por no tener programa */
     unsigned precache_keys;          /* claves leídas de precache.keys */
+    /* 0.2.46 */
+    unsigned efb_reinterprets;       /* cambios RGB8 <-> RGBA6 del EFB reinterpretados */
+    unsigned efb_copy_converted;     /* copias con conversión de formato (canales, intensidad) */
+    unsigned efb_depth_copies;       /* copias de la profundidad (formato Z24) */
+    unsigned logic_draws;            /* lotes con operación lógica hecha en el shader */
+    unsigned logic_scratch_copies;   /* copias del EFB para leer el destino (sin framebuffer fetch) */
 } PnGpuStats;
 extern PnGpuStats pn_gpu_stats;
 

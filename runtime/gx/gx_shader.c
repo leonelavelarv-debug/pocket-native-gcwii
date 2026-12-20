@@ -77,6 +77,16 @@ void pn_shader_key_from_state(const GxState* s, const GxHostFormat* fmt, PnShade
     k->alpha_func = af & 0xFF0000u;
     k->alpha_test = !alpha_always_passes(af);
     k->fog = (uint8_t)GX_BITS(s->bp[0xF1], 21, 3) | (uint8_t)(GX_BITS(s->bp[0xF1], 20, 1) << 3);
+    /* Operación lógica del PE (sin mezcla ni resta): GLES no la tiene. CLEAR,
+     * COPY y SET se hacen con la mezcla; las demás (OR, AND, XOR...) las hace
+     * el shader leyendo el destino. El backend dice cómo leerlo (fb_fetch). */
+    uint32_t cm = s->bp[0x41];
+    unsigned lop = GX_BITS(cm, 12, 4);
+    if (!GX_BITS(cm, 0, 1) && GX_BITS(cm, 1, 1) && !GX_BITS(cm, 11, 1) && lop != 0 && lop != 3 && lop != 15)
+        k->logic_op = (uint8_t)(lop + 1);
+    /* textura Z: la última muestra de textura cambia la profundidad */
+    unsigned zop = GX_BITS(s->bp[0xF5], 2, 2), ztype = GX_BITS(s->bp[0xF5], 0, 2);
+    if (zop == 1 || zop == 2) k->ztex = (uint8_t)(zop | (ztype << 2));
 }
 
 uint64_t pn_shader_key_hash(const PnShaderKey* k) {
@@ -106,7 +116,7 @@ static const char* UBO_VS =
 
 static const char* UBO_PS =
     "layout(std140) uniform PS {\n"
-    "  vec4 u_reg[4]; vec4 u_konst[4]; vec4 u_aref; vec4 u_fog; vec4 u_fogcol; vec4 u_dstalpha;\n};\n";
+    "  vec4 u_reg[4]; vec4 u_konst[4]; vec4 u_aref; vec4 u_fog; vec4 u_fogcol; vec4 u_dstalpha; highp vec4 u_zbias;\n};\n";
 
 /* ---- shader de vértices ---------------------------------------------------- */
 static int has(const PnShaderKey* k, unsigned va) { return (k->attrs >> va) & 1u; }
@@ -264,11 +274,16 @@ static const char* cmp_op(unsigned f) {
 size_t pn_shader_fragment(const PnShaderKey* k, char* buf, size_t cap) {
     Out o = {buf, 0, cap, 0};
     char sw[5];
-    put(&o, "#version 300 es\nprecision mediump float;\nprecision highp int;\n%s", UBO_PS);
+    const unsigned fetch = k->logic_op ? k->fb_fetch : 0;
+    put(&o, "#version 300 es\n");
+    if (fetch == 1) put(&o, "#extension GL_EXT_shader_framebuffer_fetch : require\n");
+    else if (fetch == 2) put(&o, "#extension GL_ARM_shader_framebuffer_fetch : require\n");
+    put(&o, "precision mediump float;\nprecision highp int;\n%s", UBO_PS);
     put(&o, "uniform sampler2D s_tex[8];\n");
+    if (fetch == 3) put(&o, "uniform highp sampler2D s_efb;\n");
     put(&o, "in mediump vec4 v_col0;\nin mediump vec4 v_col1;\n");
     for (unsigned t = 0; t < k->num_texgens; t++) put(&o, "in highp vec3 v_tex%u;\n", t);
-    put(&o, "out vec4 o_color;\n");
+    put(&o, fetch == 1 ? "inout vec4 o_color;\n" : "out vec4 o_color;\n");
     put(&o, "void main() {\n  vec4 prev = u_reg[0], c0 = u_reg[1], c1 = u_reg[2], c2 = u_reg[3];\n");
     put(&o, "  vec4 tex = vec4(0.0), ras = vec4(0.0);\n");
 
@@ -366,6 +381,27 @@ size_t pn_shader_fragment(const PnShaderKey* k, char* buf, size_t cap) {
         }
         put(&o, "  col.rgb = mix(col.rgb, u_fogcol.rgb, f);\n");
     }
-    put(&o, "  col.a = mix(col.a, u_dstalpha.y, u_dstalpha.x);\n  o_color = col;\n}\n");
+    if (k->ztex) {
+        /* como Dolphin: u8 = A, u16 = R + 256 A, u24 = 65536 R + 256 G + B, más el sesgo */
+        unsigned zop = k->ztex & 3, ztype = (k->ztex >> 2) & 3;
+        put(&o, "  highp uvec4 zt = uvec4(clamp(tex, 0.0, 1.0) * 255.0 + 0.5);\n");
+        if (ztype == 0) put(&o, "  highp uint zv = zt.a;\n");
+        else if (ztype == 1) put(&o, "  highp uint zv = zt.r + (zt.a << 8);\n");
+        else put(&o, "  highp uint zv = (zt.r << 16) + (zt.g << 8) + zt.b;\n");
+        put(&o, "  zv += uint(u_zbias.x);\n");
+        if (zop == 1) put(&o, "  zv += uint(gl_FragCoord.z * 16777215.0 + 0.5);\n");
+        put(&o, "  gl_FragDepth = float(zv & 0xFFFFFFu) / 16777215.0;\n");
+    }
+    put(&o, "  col.a = mix(col.a, u_dstalpha.y, u_dstalpha.x);\n");
+    if (k->logic_op) {
+        static const char* dsts[4] = {"vec4(0.0)", "o_color", "gl_LastFragColorARM", "texelFetch(s_efb, ivec2(gl_FragCoord.xy), 0)"};
+        static const char* ops[16] = {
+            "uvec4(0u)", "ls & ld", "ls & ~ld", "ls", "~ls & ld", "ld", "ls ^ ld", "ls | ld",
+            "~(ls | ld)", "~(ls ^ ld)", "~ld", "ls | ~ld", "~ls", "~ls | ld", "~(ls & ld)", "uvec4(255u)"};
+        put(&o, "  highp uvec4 ls = uvec4(clamp(col, 0.0, 1.0) * 255.0 + 0.5);\n");
+        put(&o, "  highp uvec4 ld = uvec4(clamp(%s, 0.0, 1.0) * 255.0 + 0.5);\n", dsts[fetch & 3]);
+        put(&o, "  col = vec4((%s) & 255u) / 255.0;\n", ops[(k->logic_op - 1) & 15]);
+    }
+    put(&o, "  o_color = col;\n}\n");
     return o.overflow ? 0 : o.n;
 }

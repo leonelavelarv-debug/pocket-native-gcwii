@@ -47,6 +47,17 @@ este repositorio. `pnwii.py` reimplementa su suma de firmas para leerla.
 `runtime/hw/ax.c` sigue la distribución de los bloques de parámetros y de las
 listas de órdenes del ucode AXWii de su HLE del DSP (AXWii.cpp, AXVoice.h,
 AXStructs.h), reescrita en C.
+`runtime/gx/gx_gles.c` (0.2.46) sigue la conversión de las copias del EFB a
+textura de TextureConverterShaderGen.cpp (canales por formato, constantes de
+intensidad YUV, profundidad en tres bytes) y la textura Z de
+PixelShaderManager.cpp (pesos por tipo), reescritas en GLSL.
+
+## Tuna Skyward / Tuna Kart (tuna_gx) — GPL-3.0
+https://github.com/leonelavelarv-debug/tuna-skyward. De sus arreglos de
+`tuna_gx` para Skyward Sword salieron las ideas de 0.2.46 (alfa del EFB en
+RGB8, reinterpretar RGB8 <-> RGBA6, OR de RGB8 leyendo una copia del EFB,
+copias de Z24 por canal); el código de aquí está escrito en C para el
+renderizador de este proyecto, no se copió el suyo (C++).
 
 ## NWiiRecomp — no usado
 Su licencia (no comercial, con restricciones heredables) es incompatible con

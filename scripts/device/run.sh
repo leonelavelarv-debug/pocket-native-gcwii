@@ -22,6 +22,8 @@ if [ -f "$data/profile.conf" ]; then
     done < <(grep -E '^PN_[A-Z_]+=' "$data/profile.conf" | tr -d ' \r')
 fi
 args=(--scale "$scale" --data "$data")
+# binario con contadores (kit --pgo-generar): el perfil se escribe al salir en data/<ID>/perfil
+export GCOV_PREFIX="$data/perfil" GCOV_PREFIX_STRIP=1
 [ "$wii" = 1 ] && args+=(--wii)
 [ -f "$data/fps" ] && args+=(--fps)
 "$dir/power.sh" "$power"

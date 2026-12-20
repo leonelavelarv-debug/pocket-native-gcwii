@@ -21,6 +21,26 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.46: los arreglos gráficos de Tuna Skyward, hechos en el renderizador de aquí:
+  - color y profundidad del EFB como texturas (antes renderbuffers) para leerlos en shaders;
+  - copias del EFB a textura con formato: cada formato de destino guarda lo que el juego lee al
+    muestrearla (GB8 como IA8 = G,G,G,B; R8 = R,R,R,R; RGB565, RGB5A3, A8...), intensidad YUV,
+    y copias de la profundidad (Z24) en tres bytes. RGBA8 de color sigue con el blit;
+  - reinterpretar el EFB al cambiar entre RGB8_Z24 y RGBA6_Z24 (BP 0x43);
+  - operaciones lógicas del PE (OR, AND, XOR...) en el shader: con framebuffer fetch (EXT o ARM)
+    o, sin él, leyendo una copia del EFB hecha antes de cada dibujo (un dibujo por lote);
+  - textura Z (BP 0xF4/0xF5: u8/u16/u24, sumar o reemplazar) con gl_FragDepth;
+  - el rastro de cuadros dice el formato real y el pf de cada copia; precache2.keys (la clave
+    del shader creció).
+  Audio: la capa de Tuna Kart (cola SDL de 120 ms que descarta si se llena) no tiene nada que
+  falte aquí; los cortes vienen de la velocidad (en el título salen ~300 listas AX de 1667 cada
+  5 s).
+- [x] 0.2.45:
+  - lectura de vértices por columnas: cada atributo se lee para todos los vértices del dibujo
+    con el formato y el número de componentes ya decididos (bucle recto, que el compilador puede
+    vectorizar con NEON). Comparada byte a byte con la de siempre en 20 000 formatos al azar;
+    en PC, la mitad de tiempo por dibujo. NBT con tres índices sigue por la de siempre.
+  - optimización guiada por perfil: kit/build-game.sh --pgo-generar y --pgo-usar (ver README).
 - [x] 0.2.44: con 0.2.43 las salidas por instrucciones de caché bajaron de ~47 millones a ~340 mil y
   el título subió de ~5,2 a ~6 cuadros/s. Medido por fin dentro del hilo de la GPU: leer vértices
   ~41 %, solo glDraw ~19 %, copias 12 %, uniformes 1 %. En la CPU, el punto más caliente de todas

@@ -29,6 +29,11 @@ typedef struct PnShaderKey {
     uint16_t ksel[16];     /* kcsel(5) | kasel(5) << 5 */
     uint8_t swap[4][4];    /* tablas de intercambio usadas */
     uint32_t alpha_func;   /* BP 0xF3 sin las referencias */
+    /* 0.2.46 (lo que corrigió Tuna Skyward): */
+    uint8_t logic_op;      /* operación lógica del PE + 1 que hace el shader (0: ninguna) */
+    uint8_t fb_fetch;      /* cómo lee el destino: 1 EXT_shader_framebuffer_fetch, 2 ARM, 3 textura s_efb */
+    uint8_t ztex;          /* textura Z: operación (1 sumar, 2 reemplazar) | tipo << 2 (u8, u16, u24) */
+    uint8_t pad2;
 } PnShaderKey;
 
 void pn_shader_key_from_state(const GxState* s, const GxHostFormat* fmt, PnShaderKey* key);
@@ -59,6 +64,7 @@ typedef struct PnPsUniforms {
     float fog[4];          /* a, b_mag, b_shift, c */
     float fog_color[4];
     float dst_alpha[4];    /* x: activo, y: valor */
+    float zbias[4];        /* x: sesgo de la textura Z (BP 0xF4) */
 } PnPsUniforms;
 
 #ifdef __cplusplus

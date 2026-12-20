@@ -13,6 +13,7 @@
 
 #include "gx/gx.h"
 #include "gx/gx_gles.h"
+#include "gx/gx_shader.h"
 #include "pn_mem.h"
 
 static int failures;
@@ -161,6 +162,133 @@ int main(void) {
         CHECK(px[1] == 255 && px[2] == 0);            /* sigue verde (antes: azul) */
         bp(0x41000018u);
         CHECK(glGetError() == GL_NO_ERROR);
+    }
+
+    /* ---- 3b) 0.2.46: copias con formato, de profundidad, reinterpretar y lógica ---- */
+    {
+        GLint efb = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &efb);
+        GLuint rd;
+        glGenFramebuffers(1, &rd);
+        uint8_t px[4];
+#define READ_COPY(addr)                                                                               \
+        do {                                                                                          \
+            GLuint t_ = gx_gles_debug_copy_texture(addr);                                             \
+            CHECK(t_ != 0);                                                                           \
+            glBindFramebuffer(GL_FRAMEBUFFER, rd);                                                    \
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t_, 0);       \
+            glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);                                  \
+            glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)efb);                                           \
+        } while (0)
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)efb);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthMask(GL_TRUE);
+        glClearColor(0x20 / 255.f, 0x80 / 255.f, 0xF0 / 255.f, 0x40 / 255.f);
+        glClearDepthf(0.5f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        bp(0x43000000u);                                   /* RGB8_Z24 */
+        bp(0x49000000u); bp(0x4A000000u | (7u << 10) | 7u); /* 8x8 */
+        /* GB8 (tp 9): se lee como IA8 = (G, G, G, B) */
+        bp(0x4B000000u | (0x00400000u >> 5));
+        bp(0x52000000u | (9u << 3));
+        READ_COPY(0x00400000u);
+        CHECK(px[0] == 0x80 && px[1] == 0x80 && px[2] == 0x80 && px[3] == 0xF0);
+        /* R8 con intensidad (tp 1, bits 15 y 16): Y = 112 */
+        bp(0x4B000000u | (0x00410000u >> 5));
+        bp(0x52000000u | (1u << 3) | (1u << 15) | (1u << 16));
+        READ_COPY(0x00410000u);
+        CHECK(px[0] == 112 && px[3] == 112);
+        /* RGBA8 sin alfa en el EFB: alfa 255 (blit de siempre) */
+        bp(0x4B000000u | (0x00420000u >> 5));
+        bp(0x52000000u | (12u << 3));
+        READ_COPY(0x00420000u);
+        CHECK(px[0] == 0x20 && px[1] == 0x80 && px[2] == 0xF0 && px[3] == 255);
+        /* profundidad (Z24): 0.5 -> 0x800000; RGBA8 = (80, 00, 00, FF); G8 (tp 3) = 0 */
+        bp(0x43000003u);
+        bp(0x4B000000u | (0x00430000u >> 5));
+        bp(0x52000000u | (12u << 3));
+        READ_COPY(0x00430000u);
+        CHECK(px[0] == 0x80 && px[1] == 0 && px[2] == 0 && px[3] == 255);
+        bp(0x4B000000u | (0x00440000u >> 5));
+        bp(0x52000000u | (3u << 3));
+        READ_COPY(0x00440000u);
+        CHECK(px[0] == 0 && px[3] == 0);
+        CHECK(pn_gpu_stats.efb_depth_copies == 2);
+        /* reinterpretar: 0x2080F0 en RGB8 -> RGBA6 (8, 8, 3, 48) = (32, 32, 12, 195) y vuelta exacta */
+        bp(0x43000000u);
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)efb);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glClearColor(0x20 / 255.f, 0x80 / 255.f, 0xF0 / 255.f, 0x40 / 255.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        unsigned ri = pn_gpu_stats.efb_reinterprets;
+        bp(0x43000001u);
+        CHECK(pn_gpu_stats.efb_reinterprets == ri + 1);
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)efb);
+        glReadPixels(3, 3, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        CHECK(px[0] == 32 && px[1] == 32 && px[2] == 12 && px[3] == 195);
+        bp(0x43000000u);
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)efb);
+        glReadPixels(3, 3, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        if (!(px[0] == 0x20 && px[1] == 0x80 && px[2] == 0xF0 && px[3] == 255)) fprintf(stderr, "vuelta: %02X %02X %02X %02X\n", px[0], px[1], px[2], px[3]);
+        CHECK(px[0] == 0x20 && px[1] == 0x80 && px[2] == 0xF0 && px[3] == 255);
+        CHECK(glGetError() == GL_NO_ERROR);
+        glDeleteFramebuffers(1, &rd);
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)efb);
+        /* shaders con operación lógica (OR) y textura Z: compilan y enlazan en cada modo */
+        {
+            uint32_t keep41 = gx.bp[0x41], keepF5 = gx.bp[0xF5];
+            gx.bp[0x41] = (1u << 1) | (1u << 3) | (7u << 12);
+            gx.bp[0xF5] = 2u | (2u << 2);
+            static char vs[1 << 16], fs[1 << 16];
+            for (int mode = 1; mode <= 3; mode++) {
+                if (mode == 1 && gx_gles_debug_fetch_mode() != 1) continue;
+                if (mode == 2) continue; /* ARM: no lo tiene Mesa */
+                PnShaderKey k;
+                pn_shader_key_from_state(&gx, gx_host_format(0), &k);
+                CHECK(k.logic_op == 8 && k.ztex == (2 | (2 << 2)));
+                k.fb_fetch = (uint8_t)mode;
+                CHECK(pn_shader_vertex(&k, vs, sizeof vs) > 0 && pn_shader_fragment(&k, fs, sizeof fs) > 0);
+                GLuint pr = glCreateProgram();
+                const char* srcs[2] = {vs, fs};
+                GLenum types[2] = {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER};
+                for (int i = 0; i < 2; i++) {
+                    GLuint sh = glCreateShader(types[i]);
+                    glShaderSource(sh, 1, &srcs[i], NULL);
+                    glCompileShader(sh);
+                    GLint ok = 0;
+                    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+                    if (!ok) { char log[1024]; glGetShaderInfoLog(sh, sizeof log, NULL, log); fprintf(stderr, "modo %d:\n%s\n%s\n", mode, log, srcs[i]); }
+                    CHECK(ok);
+                    glAttachShader(pr, sh);
+                    glDeleteShader(sh);
+                }
+                glLinkProgram(pr);
+                GLint linked = 0;
+                glGetProgramiv(pr, GL_LINK_STATUS, &linked);
+                CHECK(linked);
+                glDeleteProgram(pr);
+            }
+            gx.bp[0x41] = keep41;
+            gx.bp[0xF5] = keepF5;
+        }
+        /* un dibujo de verdad con OR: el programa se crea y no hay errores de GL */
+        {
+            unsigned ld = pn_gpu_stats.logic_draws, fails = pn_gpu_stats.program_failures;
+            bp(0x41000000u | (1u << 1) | (1u << 3) | (7u << 12));
+            plan.offset[PN_VA_CLR0] = 0xFF; plan.components[PN_VA_CLR0] = 0; plan.stride = 12; plan.key = 1;
+            d.vertices = (const uint8_t*)tri12;
+            be->draw(&d);
+            be->draw(&d);
+            be->sync_point();
+            CHECK(pn_gpu_stats.logic_draws > ld && pn_gpu_stats.program_failures == fails);
+            CHECK(glGetError() == GL_NO_ERROR);
+            bp(0x41000018u);
+        }
+        printf("gles: copias con formato, de profundidad y reinterpretar OK (operaciones lógicas: modo %d)\n",
+               gx_gles_debug_fetch_mode());
+#undef READ_COPY
     }
 
     /* ---- 4) copia RGBA8 de 128x128 (64 KiB en RAM): la CPU escribe en +8 KiB ---- */

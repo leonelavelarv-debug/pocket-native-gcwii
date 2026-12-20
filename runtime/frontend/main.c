@@ -503,9 +503,21 @@ static void heartbeat(void) {
             uint64_t td, tu;
             unsigned uup, usame;
             gx_debug_times2(&td, &tu, &uup, &usame);
-            fprintf(stderr, "  gpu detalle en %%: leer vértices ~%llu | uniformes %llu (subidos %u, iguales %u) | solo glDraw %llu\n",
-                    (unsigned long long)(vest * 100 / span), (unsigned long long)(tu * 100 / span), uup, usame,
-                    (unsigned long long)(td * 100 / span));
+            static uint64_t prev_fast, prev_slow;
+            uint64_t vf = gx_vtx_fast_calls - prev_fast, vs = gx_vtx_slow_calls - prev_slow;
+            prev_fast = gx_vtx_fast_calls; prev_slow = gx_vtx_slow_calls;
+            fprintf(stderr, "  gpu detalle en %%: leer vértices ~%llu (por columnas %llu%% de los dibujos) | uniformes %llu (subidos %u, iguales %u) | solo glDraw %llu\n",
+                    (unsigned long long)(vest * 100 / span), (unsigned long long)(vf + vs ? vf * 100 / (vf + vs) : 0),
+                    (unsigned long long)(tu * 100 / span), uup, usame, (unsigned long long)(td * 100 / span));
+        }
+        {
+            static PnGpuStats pg;
+            PnGpuStats g = pn_gpu_stats;
+            fprintf(stderr, "  efb: reinterpretaciones %u | copias con formato %u (de profundidad %u) | lotes con operación lógica %u (copias del EFB para leer el destino %u)\n",
+                    g.efb_reinterprets - pg.efb_reinterprets, g.efb_copy_converted - pg.efb_copy_converted,
+                    g.efb_depth_copies - pg.efb_depth_copies, g.logic_draws - pg.logic_draws,
+                    g.logic_scratch_copies - pg.logic_scratch_copies);
+            pg = g;
         }
         prof_sleep_ns = prof_gpu_ns = prof_swap_ns = 0;
         memset(prof_pc, 0, sizeof prof_pc);
@@ -660,6 +672,10 @@ int main(int argc, char** argv) {
     if (data) { snprintf(path, sizeof path, "%s/shaders", data); gc.shader_cache_dir = strdup(path); }
     if (data) gc.capture_dir = strdup(data);
     gc.get_proc = SDL_GL_GetProcAddress;
+#ifdef PN_PGO_GENERATE
+    fprintf(stderr, "pgo: binario con contadores (más lento). El perfil se escribe al salir con Select + Start, en %s/perfil\n",
+            data ? data : ".");
+#endif
     if (data) {
         /* rastreo.txt: tramos "INICIO FIN" en hexadecimal, uno por línea */
         snprintf(path, sizeof path, "%s/rastreo.txt", data);

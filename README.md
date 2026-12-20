@@ -12,7 +12,7 @@ para 3DS: todo lo pesado en la PC, solo lo indispensable en la consola.
 
 > No trae código, datos ni shaders de Nintendo. Necesitas tu propio disco.
 
-## Estado (0.2.44)
+## Estado (0.2.46)
 
 Base completa y probada en la PC; **todavía sin juego comercial arrancado**.
 Ver [docs/ROADMAP.md](docs/ROADMAP.md).
@@ -57,6 +57,21 @@ kit/build-game.sh /mnt/c/juegos/SOUP01 --wii        # Skyward Sword (carpeta ext
 Copia `out/ports/*` a la carpeta `ports` de la tarjeta y tu disco a
 `ports/pocketnative-gcw/games/<ID>/`. Detalles en
 [docs/COMPILAR.md](docs/COMPILAR.md).
+
+### Optimización guiada por perfil (PGO)
+
+Dos compilaciones completas y una partida en medio:
+
+1. `kit/build-game.sh /mnt/c/juegos/SOUP01 --wii --pgo-generar` y copia el port a la consola.
+   Ese binario lleva contadores y va más lento.
+2. Juega 10-15 minutos por lo que quieras que vaya rápido (intro, título, menús, juego) y sal
+   con Select + Start. Si el juego se cuelga o se mata el proceso, no se escribe el perfil.
+3. Copia `ports/pocketnative-gcw/data/<ID>/perfil/*.gcda` de la consola a `pgo/<ID>/` en el repo
+   (la carpeta no se sube a git).
+4. `kit/build-game.sh /mnt/c/juegos/SOUP01 --wii --pgo-usar` y copia el port.
+
+El perfil vale mientras no cambie el C generado del juego. Después de una compilación sin
+perfil, la siguiente con `--pgo-usar` vuelve a compilar todo.
 
 ## Documentos
 

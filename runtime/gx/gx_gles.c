@@ -26,7 +26,13 @@
 PnGpuStats pn_gpu_stats;
 
 static PnGlesConfig cfg;
-static GLuint efb_fbo, efb_color, efb_depth;
+static GLuint efb_fbo, efb_color, efb_depth; /* 0.2.46: texturas (antes renderbuffers) para poder leerlas en shaders */
+/* 0.2.46, ideas de Tuna Skyward: copias con formato, profundidad, reinterpretar
+ * RGB8 <-> RGBA6 y operaciones lógicas por shader */
+static GLuint blit_vao, copy_prog, reint_prog, scratch_tex, scratch_fbo;
+static GLint copy_u_rect = -1, copy_u_fmt = -1, copy_u_flags = -1, reint_u_to6 = -1;
+static int fb_fetch_mode = 3; /* 1 EXT, 2 ARM, 3 copiar el EFB a s_efb */
+#define EFB_SCRATCH_UNIT 8
 static int efb_w, efb_h;
 static GLuint vbo, ibo, ubo_vs, ubo_ps, vao;
 static PnVsUniforms vsu;
@@ -55,7 +61,7 @@ static struct {
     GLint vp[4], sc[4];
     GLuint prog;
     unsigned active; /* unidad + 1 */
-    GLuint tex[8];
+    GLuint tex[16];
     uint32_t attr_enabled;
     uint32_t attr_key, attr_stride;
     uint8_t attr_offset[16], attr_comp[16];
@@ -99,7 +105,7 @@ static void gs_bind_tex(unsigned unit, GLuint t) {
     if (gs.tex[unit] != t || !t) { glBindTexture(GL_TEXTURE_2D, t); gs.tex[unit] = t; }
 }
 static void gs_forget_tex(GLuint t) {
-    for (unsigned u = 0; u < 8; u++) if (gs.tex[u] == t) gs.tex[u] = 0;
+    for (unsigned u = 0; u < 16; u++) if (gs.tex[u] == t) gs.tex[u] = 0;
 }
 
 /* ---- buffers de streaming ------------------------------------------------- */
@@ -297,6 +303,8 @@ static GLuint build_program(const PnShaderKey* key, uint64_t hash) {
         GLint loc = glGetUniformLocation(prog, name);
         if (loc >= 0) glUniform1i(loc, i);
     }
+    GLint le = glGetUniformLocation(prog, "s_efb");
+    if (le >= 0) glUniform1i(le, EFB_SCRATCH_UNIT);
     return prog;
 }
 
@@ -341,7 +349,7 @@ static Program* get_program(const PnShaderKey* key) {
 int gx_gles_precache(void (*progress)(int, int)) {
     if (!cfg.shader_cache_dir) return 0;
     char path[1024];
-    snprintf(path, sizeof path, "%s/precache.keys", cfg.shader_cache_dir);
+    snprintf(path, sizeof path, "%s/precache2.keys", cfg.shader_cache_dir);
     FILE* f = fopen(path, "rb");
     if (!f) return 0;
     fseek(f, 0, SEEK_END);
@@ -744,11 +752,25 @@ static void update_ps_uniforms(void) {
     int blend_reads_src_alpha = GX_BITS(cm, 0, 1) && !GX_BITS(cm, 11, 1) && (sf == 4 || sf == 5 || df == 4 || df == 5);
     psu.dst_alpha[0] = blend_reads_src_alpha ? 0.f : (float)GX_BITS(gx.bp[0x42], 8, 1);
     psu.dst_alpha[1] = (float)GX_BITS(gx.bp[0x42], 0, 8) / 255.f;
+    psu.zbias[0] = (float)(gx.bp[0xF4] & 0xFFFFFFu);
     upload_ubo(ubo_ps, PN_UBO_PS_BINDING, &psu, sizeof psu, &psu_last, &psu_have);
 }
 
+static void flush_batch(void);
+static void efb_reinterpret(int to6);
 static void on_bp(uint32_t reg, uint32_t old) {
-    (void)old;
+    if (reg == 0x43) {
+        /* El EFB guarda 24 bits por píxel; RGB8_Z24 los lee como R8 G8 B8 y
+         * RGBA6_Z24 como R6 G6 B6 A6. Skyward Sword dibuja en RGB8, cambia a
+         * RGBA6 y saca su máscara del desenfoque del alfa (y al revés): hay
+         * que convertir lo que ya está dibujado, como la Wii y Dolphin. */
+        unsigned was = GX_BITS(old, 0, 3), now = GX_BITS(gx.bp[0x43], 0, 3);
+        if (was != now && was <= 1 && now <= 1) {
+            flush_batch();
+            efb_reinterpret(now == 1);
+        }
+        return;
+    }
     if (reg >= 0xE0 && reg <= 0xE7) {
         uint32_t v = gx.bp[reg];
         unsigned i = (reg - 0xE0) / 2;
@@ -762,7 +784,7 @@ static void on_bp(uint32_t reg, uint32_t old) {
             else { tev_reg[i][0] = lo; tev_reg[i][3] = hi; }
         }
         psu_dirty = 1;
-    } else if (reg == 0xF3 || (reg >= 0xEE && reg <= 0xF2) || reg == 0x42 || reg == 0x41) {
+    } else if (reg == 0xF3 || reg == 0xF4 || (reg >= 0xEE && reg <= 0xF2) || reg == 0x42 || reg == 0x41) {
         psu_dirty = 1;
     }
 }
@@ -873,6 +895,7 @@ static uint8_t stage_v[VBO_SIZE];
 static uint16_t stage_i[IBO_SIZE / 2];
 static struct {
     int active, cls;
+    int solo;         /* operación lógica leyendo una copia del EFB: un dibujo por lote */
     GxHostFormat fmt; /* copia inmutable */
     size_t vbytes;    /* bytes de vértices en stage_v */
     unsigned verts;   /* vértices en el lote */
@@ -1019,11 +1042,35 @@ static int bind_state_for_draw(const GxDraw* d) {
         if (psu_dirty) { update_ps_uniforms(); psu_dirty = 0; }
         t_ubo_ns += gx_now() - tu;
     }
+    batch.solo = 0;
+    {
+        /* operación lógica sin framebuffer fetch: el shader lee el destino de
+         * una copia del EFB hecha justo antes, y cada dibujo va solo en su lote
+         * (el siguiente tiene que ver lo que dibujó este) */
+        uint32_t cm = gx.bp[0x41];
+        unsigned lop = GX_BITS(cm, 12, 4);
+        int logic = !GX_BITS(cm, 0, 1) && GX_BITS(cm, 1, 1) && !GX_BITS(cm, 11, 1) && lop != 0 && lop != 3 && lop != 15;
+        if (logic) {
+            pn_gpu_stats.logic_draws++;
+            if (fb_fetch_mode == 3 && scratch_fbo) {
+                gs_cap(GL_SCISSOR_TEST, &gs.scissor_test, 0);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, efb_fbo);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, scratch_fbo);
+                glBlitFramebuffer(0, 0, efb_w, efb_h, 0, 0, efb_w, efb_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
+                gs_bind_tex(EFB_SCRATCH_UNIT, scratch_tex);
+                pn_gpu_stats.logic_scratch_copies++;
+                batch.solo = 1;
+                gl_lost = 1; /* el recorte vuelve a ponerse abajo */
+            }
+        }
+    }
     if (gl_lost || (gx.dirty & (GX_DIRTY_PE | GX_DIRTY_VIEWPORT))) apply_pe_state();
     if (gl_lost || (gx.dirty & (GX_DIRTY_VIEWPORT | GX_DIRTY_SCISSOR))) apply_viewport_scissor();
     gl_lost = 0;
     PnShaderKey key;
     pn_shader_key_from_state(&gx, d->fmt, &key);
+    if (key.logic_op) key.fb_fetch = (uint8_t)fb_fetch_mode;
     Program* p = get_program(&key);
     if (!p) {
         /* sin programa (no compiló): mejor no dibujar que dibujar con el de antes */
@@ -1059,7 +1106,7 @@ static void gles_draw(const GxDraw* d) {
     const size_t vmax = persistent ? PRING_V / PRING_SEGS : VBO_SIZE, imax = persistent ? PRING_I / PRING_SEGS : IBO_SIZE;
     if (vbytes > vmax || (size_t)nidx * 2 > imax) return; /* no cabe ni solo */
     /* ¿se puede añadir al lote actual? mismo estado, mismo formato completo, misma clase */
-    int join = batch.active && gx.dirty == 0 && !psu_dirty && batch.cls == cls && same_format(&batch.fmt, d->fmt) &&
+    int join = batch.active && !batch.solo && gx.dirty == 0 && !psu_dirty && batch.cls == cls && same_format(&batch.fmt, d->fmt) &&
                batch.verts + d->count <= 65535 && batch.vbytes + vbytes <= vmax &&
                ((size_t)batch.indices + nidx) * 2 <= imax;
     if (!join) {
@@ -1155,6 +1202,151 @@ static void present_xfb(int sx, int sy, int sw, int sh) {
     ftrace_last_use = 0;
 }
 
+/* ---- pasadas auxiliares (0.2.46) ------------------------------------------------
+ * Un triángulo que cubre la pantalla, sin atributos (VAO vacío). */
+static const char* BLIT_VS =
+    "#version 300 es\n"
+    "out highp vec2 v_uv;\n"
+    "void main() {\n"
+    "  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+    "  v_uv = p;\n"
+    "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+/* Copia del EFB a textura con el formato de destino. flags: 1 profundidad,
+ * 2 intensidad (YUV), 4 el EFB no tiene alfa (se lee 255). */
+static const char* COPY_FS =
+    "#version 300 es\n"
+    "precision highp float;\nprecision highp int;\n"
+    "uniform highp sampler2D u_color;\nuniform highp sampler2D u_depth;\n"
+    "uniform vec4 u_rect;\nuniform int u_fmt;\nuniform int u_flags;\n"
+    "in highp vec2 v_uv;\nout vec4 o;\n"
+    "vec4 x4(uvec4 c) { return vec4(c >> 4u) * (17.0 / 255.0); }\n"
+    "void main() {\n"
+    "  vec2 uv = u_rect.xy + v_uv * u_rect.zw;\n"
+    "  uvec4 t;\n"
+    "  if ((u_flags & 1) != 0) {\n"
+    "    ivec2 sz = textureSize(u_depth, 0);\n"
+    "    ivec2 p = clamp(ivec2(uv * vec2(sz)), ivec2(0), sz - 1);\n"
+    "    uint z = uint(clamp(texelFetch(u_depth, p, 0).r, 0.0, 1.0) * 16777215.0 + 0.5);\n"
+    "    t = uvec4((z >> 16) & 255u, (z >> 8) & 255u, z & 255u, 255u);\n"
+    "  } else {\n"
+    "    t = uvec4(clamp(texture(u_color, uv), 0.0, 1.0) * 255.0 + 0.5);\n"
+    "    if ((u_flags & 4) != 0) t.a = 255u;\n"
+    "  }\n"
+    "  if ((u_flags & 2) != 0) {\n"
+    "    ivec3 c = ivec3(t.rgb);\n"
+    "    ivec3 yuv = ivec3(((66 * c.r + 129 * c.g + 25 * c.b + 128) >> 8) + 16,\n"
+    "                      ((-38 * c.r - 74 * c.g + 112 * c.b + 128) >> 8) + 128,\n"
+    "                      ((112 * c.r - 94 * c.g - 18 * c.b + 128) >> 8) + 128);\n"
+    "    t.rgb = uvec3(clamp(yuv, 0, 255));\n"
+    "  }\n"
+    "  vec4 f = vec4(t) / 255.0;\n"
+    "  switch (u_fmt) {\n"
+    "  case 0: o = x4(t.rrrr); break;\n"                       /* R4 -> I4 */
+    "  case 1: case 8: o = f.rrrr; break;\n"                   /* R8 -> I8 */
+    "  case 2: o = x4(t.rrra); break;\n"                       /* RA4 -> IA4 */
+    "  case 3: o = f.rrra; break;\n"                           /* RA8 -> IA8 */
+    "  case 4: {\n"                                            /* RGB565 */
+    "    uvec3 q = uvec3(t.r >> 3, t.g >> 2, t.b >> 3);\n"
+    "    o = vec4(vec3((q.r << 3) | (q.r >> 2), (q.g << 2) | (q.g >> 4), (q.b << 3) | (q.b >> 2)) / 255.0, 1.0);\n"
+    "    break;\n"
+    "  }\n"
+    "  case 5:\n"                                              /* RGB5A3 */
+    "    if (t.a > 224u) {\n"
+    "      uvec3 q = t.rgb >> 3;\n"
+    "      o = vec4(vec3((q << 3) | (q >> 2)) / 255.0, 1.0);\n"
+    "    } else {\n"
+    "      uvec3 q = t.rgb >> 4;\n"
+    "      uint a = t.a >> 5;\n"
+    "      o = vec4(vec3(q * 17u) / 255.0, float((a << 5) | (a << 2) | (a >> 1)) / 255.0);\n"
+    "    }\n"
+    "    break;\n"
+    "  case 7: o = f.aaaa; break;\n"                           /* A8 */
+    "  case 9: o = f.gggg; break;\n"                           /* G8 */
+    "  case 10: o = f.bbbb; break;\n"                          /* B8 */
+    "  case 11: o = f.rrrg; break;\n"                          /* RG8 */
+    "  case 12: o = f.gggb; break;\n"                          /* GB8 */
+    "  default: o = f; break;\n"                               /* RGBA8 */
+    "  }\n"
+    "}\n";
+/* Reinterpretar el EFB: los mismos 24 bits como R8 G8 B8 o R6 G6 B6 A6. */
+static const char* REINT_FS =
+    "#version 300 es\n"
+    "precision highp float;\nprecision highp int;\n"
+    "uniform highp sampler2D u_src;\nuniform int u_to6;\n"
+    "out vec4 o;\n"
+    "void main() {\n"
+    "  uvec4 c = uvec4(clamp(texelFetch(u_src, ivec2(gl_FragCoord.xy), 0), 0.0, 1.0) * 255.0 + 0.5);\n"
+    "  if (u_to6 != 0) {\n"
+    "    uint v = (c.r << 16) | (c.g << 8) | c.b;\n"
+    "    uvec4 q = uvec4((v >> 18) & 63u, (v >> 12) & 63u, (v >> 6) & 63u, v & 63u);\n"
+    "    o = vec4((q << 2) | (q >> 4)) / 255.0;\n"
+    "  } else {\n"
+    "    uvec4 q = c >> 2;\n"
+    "    uint v = (q.r << 18) | (q.g << 12) | (q.b << 6) | q.a;\n"
+    "    o = vec4(float((v >> 16) & 255u), float((v >> 8) & 255u), float(v & 255u), 255.0) / 255.0;\n"
+    "  }\n"
+    "}\n";
+
+/* nombre exacto en la lista de extensiones (no un prefijo de otra) */
+static int has_ext(const char* list, const char* name) {
+    size_t n = strlen(name);
+    for (const char* p = list; p && (p = strstr(p, name)) != NULL; p += n)
+        if ((p == list || p[-1] == ' ') && (p[n] == ' ' || p[n] == 0)) return 1;
+    return 0;
+}
+
+/* textura GL de la copia del EFB que vive en addr (pruebas) */
+unsigned gx_gles_debug_copy_texture(uint32_t addr) {
+    TexEntry* e = tex_slot(addr);
+    return e->tex && e->from_efb && e->addr == addr ? e->tex : 0;
+}
+int gx_gles_debug_fetch_mode(void) { return fb_fetch_mode; }
+
+static GLuint link_simple(const char* vs, const char* fs) {
+    GLuint p = glCreateProgram(), v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glLinkProgram(p);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetProgramInfoLog(p, sizeof log, NULL, log);
+        fprintf(stderr, "gx_gles: programa auxiliar no enlaza:\n%s\n", log);
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
+}
+
+static void efb_reinterpret(int to6) {
+    if (!reint_prog || !scratch_fbo) return;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, efb_fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, scratch_fbo);
+    glDisable(GL_SCISSOR_TEST);
+    glBlitFramebuffer(0, 0, efb_w, efb_h, 0, 0, efb_w, efb_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glViewport(0, 0, efb_w, efb_h);
+    glUseProgram(reint_prog);
+    glUniform1i(reint_u_to6, to6);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, scratch_tex);
+    glBindVertexArray(blit_vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(vao);
+    gs_reset();
+    gl_lost = 1;
+    pn_gpu_stats.efb_reinterprets++;
+    ftrace_add(" [%u dib] reinterpreta a %s", pn_gpu_stats.draws - ftrace_draws0, to6 ? "RGBA6" : "RGB8");
+}
+
 static void gles_efb_copy_inner(void);
 static void gles_efb_copy(void) {
     flush_batch();
@@ -1179,8 +1371,10 @@ static void gles_efb_copy_inner(void) {
     } else {
         /* a textura: queda en la GPU con la dirección de destino como clave */
         int half = GX_BITS(trig, 9, 1);
-        ftrace_add(" [%u dib] copia (%d,%d %dx%d)->%08X fmt %u%s%s", pn_gpu_stats.draws - ftrace_draws0, sx, sy, sw, sh,
-                   dest, GX_BITS(trig, 3, 4), half ? " mitad" : "", GX_BITS(trig, 11, 1) ? " borra" : "");
+        ftrace_add(" [%u dib] copia (%d,%d %dx%d)->%08X fmt %u pf %u%s%s%s", pn_gpu_stats.draws - ftrace_draws0, sx, sy, sw,
+                   sh, dest, (GX_BITS(trig, 3, 4) >> 1) | ((GX_BITS(trig, 3, 4) & 1u) << 3), GX_BITS(gx.bp[0x43], 0, 3),
+                   half ? " mitad" : "", GX_BITS(trig, 11, 1) ? " borra" : "",
+                   GX_BITS(trig, 15, 1) && GX_BITS(trig, 16, 1) ? " intensidad" : "");
         ftrace_last_use = 0;
         int tw = half ? sw / 2 : sw, th = half ? sh / 2 : sh;
         TexEntry* e = tex_slot(dest);
@@ -1204,6 +1398,40 @@ static void gles_efb_copy_inner(void) {
         if (!copy_fbo) glGenFramebuffers(1, &copy_fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, copy_fbo);
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, e->tex, 0);
+        unsigned pf = GX_BITS(gx.bp[0x43], 0, 3);
+        unsigned tp = GX_BITS(trig, 3, 4), real = (tp >> 1) | ((tp & 1u) << 3);
+        int depth = pf == 3; /* Z24: se copia la profundidad */
+        int yuv = !depth && GX_BITS(trig, 15, 1) && GX_BITS(trig, 16, 1);
+        /* Formato del destino (como el TextureConverterShaderGen de Dolphin,
+         * reescrito): la textura guarda lo que el juego leería al muestrearla,
+         * p. ej. GB8 leída como IA8 = (G, G, G, B). RGBA8 sin conversión y en
+         * color sigue con el blit de siempre, que es lo más barato. */
+        if (copy_prog && (depth || yuv || real != 6)) {
+            glBindFramebuffer(GL_FRAMEBUFFER, copy_fbo);
+            glDisable(GL_SCISSOR_TEST);
+            glDisable(GL_BLEND);
+            glDisable(GL_DEPTH_TEST);
+            glDisable(GL_CULL_FACE);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glViewport(0, 0, (GLsizei)(tw * s), (GLsizei)(th * s));
+            glUseProgram(copy_prog);
+            glBindVertexArray(blit_vao);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, efb_color);
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, efb_depth);
+            glUniform4f(copy_u_rect, sx * s / (float)efb_w, sy * s / (float)efb_h, sw * s / (float)efb_w,
+                        sh * s / (float)efb_h);
+            glUniform1i(copy_u_fmt, (GLint)real);
+            glUniform1i(copy_u_flags, (depth ? 1 : 0) | (yuv ? 2 : 0) | (pf != 1 ? 4 : 0));
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glBindVertexArray(vao);
+            glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
+            pn_gpu_stats.efb_copy_converted++;
+            if (depth) pn_gpu_stats.efb_depth_copies++;
+            gx.dirty |= GX_DIRTY_SCISSOR | GX_DIRTY_TEXTURES; /* PE y viewport: gl_lost en gles_efb_copy */
+            goto copied;
+        }
         glBindFramebuffer(GL_READ_FRAMEBUFFER, efb_fbo);
         glDisable(GL_SCISSOR_TEST);
         glBlitFramebuffer((GLint)(sx * s), (GLint)(sy * s), (GLint)((sx + sw) * s), (GLint)((sy + sh) * s),
@@ -1214,7 +1442,7 @@ static void gles_efb_copy_inner(void) {
          * EFB la zona guardada (Skyward Sword lo hace con la zona de trabajo
          * del resplandor en 336,224) no se pintaba nada y quedaba el rectángulo
          * negro. Se fuerza alfa = 1 en la copia. */
-        if (GX_BITS(gx.bp[0x43], 0, 3) != 1) {
+        if (pf != 1) {
             glBindFramebuffer(GL_FRAMEBUFFER, copy_fbo);
             glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
             glClearColor(0.f, 0.f, 0.f, 1.f);
@@ -1225,6 +1453,7 @@ static void gles_efb_copy_inner(void) {
         }
         glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
         gx.dirty |= GX_DIRTY_SCISSOR | GX_DIRTY_TEXTURES;
+    copied:
         /* efb_copy_to_ram (fase 2): glReadPixels a un PBO y codificar al
          * formato de GX en el destino, solo para juegos que lo necesiten */
     }
@@ -1268,19 +1497,70 @@ int gx_gles_init(const PnGlesConfig* c) {
     if (cfg.efb_scale <= 0) cfg.efb_scale = 1.0f;
     efb_w = (int)(640 * cfg.efb_scale);
     efb_h = (int)(528 * cfg.efb_scale);
+    /* 0.2.46: color y profundidad del EFB como texturas, para leerlos en las
+     * copias con formato, en la reinterpretación y en las copias de Z */
     glGenFramebuffers(1, &efb_fbo);
-    glGenRenderbuffers(1, &efb_color);
-    glGenRenderbuffers(1, &efb_depth);
-    glBindRenderbuffer(GL_RENDERBUFFER, efb_color);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, efb_w, efb_h);
-    glBindRenderbuffer(GL_RENDERBUFFER, efb_depth);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, efb_w, efb_h);
+    glGenTextures(1, &efb_color);
+    glBindTexture(GL_TEXTURE_2D, efb_color);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, efb_w, efb_h);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glGenTextures(1, &efb_depth);
+    glBindTexture(GL_TEXTURE_2D, efb_depth);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT24, efb_w, efb_h);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, efb_color);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, efb_depth);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, efb_color, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, efb_depth, 0);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
         fprintf(stderr, "gx_gles: EFB incompleto\n");
         return -1;
+    }
+    /* copia de trabajo del EFB: reinterpretar y operaciones lógicas sin fetch */
+    glGenTextures(1, &scratch_tex);
+    glBindTexture(GL_TEXTURE_2D, scratch_tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, efb_w, efb_h);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glGenFramebuffers(1, &scratch_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, scratch_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, scratch_tex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) scratch_fbo = 0;
+    glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
+    glGenVertexArrays(1, &blit_vao);
+    copy_prog = link_simple(BLIT_VS, COPY_FS);
+    if (copy_prog) {
+        glUseProgram(copy_prog);
+        glUniform1i(glGetUniformLocation(copy_prog, "u_color"), 0);
+        glUniform1i(glGetUniformLocation(copy_prog, "u_depth"), 1);
+        copy_u_rect = glGetUniformLocation(copy_prog, "u_rect");
+        copy_u_fmt = glGetUniformLocation(copy_prog, "u_fmt");
+        copy_u_flags = glGetUniformLocation(copy_prog, "u_flags");
+    }
+    reint_prog = link_simple(BLIT_VS, REINT_FS);
+    if (reint_prog) {
+        glUseProgram(reint_prog);
+        glUniform1i(glGetUniformLocation(reint_prog, "u_src"), 0);
+        reint_u_to6 = glGetUniformLocation(reint_prog, "u_to6");
+    }
+    glUseProgram(0);
+    {
+        const char* ext = (const char*)glGetString(GL_EXTENSIONS);
+        const char* env = getenv("PN_FB_FETCH");
+        fb_fetch_mode = 3;
+        if (has_ext(ext, "GL_EXT_shader_framebuffer_fetch")) fb_fetch_mode = 1;
+        else if (has_ext(ext, "GL_ARM_shader_framebuffer_fetch")) fb_fetch_mode = 2;
+        if (env && *env >= '1' && *env <= '3') fb_fetch_mode = *env - '0';
+        fprintf(stderr, "gx_gles: copias con formato %s, reinterpretar EFB %s, operaciones lógicas %s\n",
+                copy_prog ? "sí" : "NO", reint_prog && scratch_fbo ? "sí" : "NO",
+                fb_fetch_mode == 1 ? "con EXT_shader_framebuffer_fetch" : fb_fetch_mode == 2 ? "con ARM_shader_framebuffer_fetch"
+                                                                         : "con copia del EFB");
     }
     glGenVertexArrays(1, &vao);
     glBindVertexArray(vao);
@@ -1360,7 +1640,7 @@ int gx_gles_init(const PnGlesConfig* c) {
     glDisable(GL_DITHER);
     if (cfg.shader_cache_dir) {
         char path[1024];
-        snprintf(path, sizeof path, "%s/precache.keys", cfg.shader_cache_dir);
+        snprintf(path, sizeof path, "%s/precache2.keys", cfg.shader_cache_dir);
         precache_list = fopen(path, "ab");
     }
     gs_reset();

@@ -6,6 +6,12 @@
 # Uso (en WSL/Linux, en la raíz del repo):
 #   kit/build-game.sh <juego.iso | carpeta extraída> [--wii] [--scale 0.75] [--name "Nombre"]
 #                     [--dolphin-map archivo.map] [-j N] [--solo-runtime]
+#                     [--pgo-generar | --pgo-usar]
+#
+# --pgo-generar: binario con contadores (más lento). Juega con él un rato, sal
+#   con Select + Start y copia data/<ID>/perfil/*.gcda de la consola a
+#   pgo/<ID>/ en este repo.
+# --pgo-usar: compila con ese perfil (pgo/<ID>/). Las dos recompilan todo.
 #
 # --solo-runtime: no vuelve a buscar ganchos ni a generar C; reutiliza work/<ID>
 #   y solo recompila el runtime y enlaza (para actualizar Pocket Native sin
@@ -24,7 +30,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 src="${1:?falta el juego (ISO de GameCube o carpeta extraída)}"; shift
-wii=0; scale=1.0; name=""; jobs="$(nproc)"; dmap=""; runtime_only=0
+wii=0; scale=1.0; name=""; jobs="$(nproc)"; dmap=""; runtime_only=0; pgo=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --wii) wii=1 ;;
@@ -33,6 +39,8 @@ while [ $# -gt 0 ]; do
         --dolphin-map) dmap="$(realpath "$2")"; shift ;;
         -j) jobs="$2"; shift ;;
         --solo-runtime) runtime_only=1 ;;
+        --pgo-generar) pgo=generar ;;
+        --pgo-usar) pgo=usar ;;
         *) echo "opción desconocida: $1"; exit 1 ;;
     esac
     shift
@@ -325,9 +333,21 @@ fast=ON
 n_src_dol=$(grep -c "^/gen/${dolgen#$gen/}/chunks/" "$gen/sources.txt" || true)
 n_src_rel=$(grep -c '/chunks/' "$gen/sources.txt" || true); n_src_rel=$((n_src_rel - n_src_dol))
 echo ">> fuentes generadas: $n_src_dol del DOL, $n_src_rel de RELs"
-docker run --rm --init --platform linux/arm64 -v "$here:/src" -v "$gen:/gen" pn-gcw-arm64 bash -c "
+# perfil (PGO): la misma carpeta de compilación en las dos pasadas, para que
+# los nombres de los .gcda coincidan
+pgodir="$here/pgo/$id"
+mkdir -p "$pgodir"
+if [ "$pgo" = usar ]; then
+    n_gcda=$(find "$pgodir" -name '*.gcda' | wc -l)
+    [ "$n_gcda" -gt 0 ] || { echo "error: --pgo-usar sin perfil: copia data/$id/perfil/*.gcda de la consola a pgo/$id/"; exit 1; }
+    echo ">> perfil: $n_gcda archivos .gcda en pgo/$id"
+elif [ "$pgo" = generar ]; then
+    echo ">> perfil: binario con contadores (más lento). Juega, sal con Select + Start y trae data/$id/perfil/"
+fi
+docker run --rm --init --platform linux/arm64 -v "$here:/src" -v "$gen:/gen" -v "$pgodir:/pgo" pn-gcw-arm64 bash -c "
     cmake -S /src -B /src/build-$id -G Ninja -DPN_TARGET=h700 -DPN_GAME_DIR=/gen/${dolgen#$gen/} \
           -DPN_GAME_HEADER=$header $relargs -DPN_SOURCE_LIST=/gen/sources.txt \
+          -DPN_PGO=$pgo -DPN_PGO_DIR=/pgo \
           -DPN_FAST_FLOAT=$fast -DPN_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release &&
     cmake --build /src/build-$id -j$jobs && strip /src/build-$id/pocket-native-gcw"
 
