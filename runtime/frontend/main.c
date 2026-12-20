@@ -404,17 +404,18 @@ static void heartbeat(void) {
             AxStats an = *(volatile const AxStats*)ax_stats();
             unsigned q = audio ? SDL_GetQueuedAudioSize(audio) : 0;
             fprintf(stderr, "  audio: listas AX %llu | voces %llu (ms %llu) | muestras %llu | terminadas %llu"
-                            " | pico %d | salidas %llu | malas %llu | a SDL %llu cuadros (descartados %llu) | cola %u ms\n",
+                            " | pico %d | salidas %llu | malas %llu | sin act. %llu | no cuadran %llu | a SDL %llu cuadros (descartados %llu) | cola %u ms\n",
                     (unsigned long long)(an.lists - ap.lists), (unsigned long long)(an.voices - ap.voices),
                     (unsigned long long)(an.voice_ms - ap.voice_ms), (unsigned long long)(an.samples - ap.samples),
                     (unsigned long long)(an.ended - ap.ended), (int)an.peak, (unsigned long long)(an.outputs - ap.outputs),
                     (unsigned long long)(an.bad_addr + an.unknown - ap.bad_addr - ap.unknown),
+                    (unsigned long long)(an.shifted - ap.shifted), (unsigned long long)(an.implausible - ap.implausible),
                     audio_frames_in - in0, audio_frames_dropped - drop0, audio_freq ? q / 4u * 1000u / (unsigned)audio_freq : 0u);
             ((AxStats*)ax_stats())->peak = 0;
             /* vídeo THP: el decodificador deja cada cuadro en la caché bloqueada y lo
              * copia a la RAM por DMA; las texturas I8 grandes son sus planos Y/U/V */
             static unsigned long long lin0;
-            char tx[400];
+            char tx[900];
             gx_debug_textures(tx, sizeof tx);
             unsigned long long out_n = pn_lc_dma_out_n, lin = pn_lc_dma_in;
             if (out_n || lin != lin0 || tx[0])

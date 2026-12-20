@@ -6,6 +6,7 @@
 
 typedef struct AxStats {
     uint64_t lists, voices, voice_ms, samples, loops, ended, outputs, bad_addr, unknown;
+    uint64_t shifted, implausible, dumps; /* PB con la variante sin actualizaciones; que no cuadran; copiados al registro */
     int32_t peak; /* pico absoluto de la salida, 0..32767 */
 } AxStats;
 

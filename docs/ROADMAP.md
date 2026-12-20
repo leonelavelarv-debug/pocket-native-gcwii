@@ -21,6 +21,18 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.39: la prueba de 0.2.38 dio: calibración que sigue fallando ("no se encontró
+  dPad::ex_c::m_ex"), silencio (unas 17 voces activas pero 0 muestras leídas) y vídeo con los
+  planos Y/U/V en RAM sin cambios (subidas 0).
+  - AX: las actualizaciones por milisegundo van después de dpop (palabras 53-57), no antes.
+    Si una voz activa no cuadra (formato, dirección o tasa), se prueba la variante sin
+    actualizaciones (todo 5 palabras antes); si tampoco, la voz no se toca y se copia al
+    registro ("ax: PB ...") para ver su forma real. Línea "audio:" con "sin act." y "no cuadran".
+  - Calibración, plan B: se fotografía la zona de datos del DOL antes de la primera llamada a la
+    retrollamada de MotionPlus; el byte que pasa de 0 a 1 es m_ex[0].field_0x57. Líneas "dpad:"
+    con el estado de dPad::ex_c (sonda, tipo, calibrando, trabajo...) cuando cambia.
+  - Vídeo: la línea "vídeo:" da mínimo, máximo y huella del contenido de cada plano.
+  - Rectángulo negro: rastro de los cuadros 1000-4000 ("gx: cuadro N: ... copia ... usa ...").
 - [x] 0.2.38: en 0.2.37 la calibración de MotionPlus siempre fallaba ("No se ha podido realizar
   la calibración"), no había sonido y el vídeo de introducción no avanzaba.
   - Calibración: el KPAD real calibra con las lecturas crudas del giroscopio, que no existen

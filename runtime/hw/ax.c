@@ -41,7 +41,9 @@ enum {
     PB_NEXT_HI = 0, PB_NEXT_LO = 1, PB_MIXCTL_HI = 6, PB_MIXCTL_LO = 7, PB_RUNNING = 8, PB_IS_STREAM = 9,
     PB_SRC_TYPE = 4,
     PB_MAIN_L = 10, PB_MAIN_R = 12, /* volumen, delta */
-    PB_UPD_NUM = 41, PB_UPD_HI = 44, PB_UPD_LO = 45,
+    /* dpop (41..52) va ANTES que las actualizaciones (53..57), como en AXPBWii
+     * de Dolphin; en 0.2.38 estaban al revés y se leían basura como actualizaciones */
+    PB_UPD_NUM = 53, PB_UPD_HI = 56, PB_UPD_LO = 57,
     PB_VE_VOL = 58, PB_VE_DELTA = 59,
     PB_LOOPING = 60, PB_FORMAT = 61, PB_LOOP_HI = 62, PB_LOOP_LO = 63, PB_END_HI = 64, PB_END_LO = 65,
     PB_CUR_HI = 66, PB_CUR_LO = 67,
@@ -175,12 +177,53 @@ static void process_voice(uint16_t* pb, int sub) {
     if (stopped) { pb[PB_RUNNING] = 0; st.ended++; }
 }
 
+/* ¿Tiene sentido este PB con las palabras desde la envolvente (58) en su
+ * sitio? Formato conocido, dirección actual dentro de MEM1/MEM2 y tasa > 0. */
+static int pb_plausible(const uint16_t* pb) {
+    unsigned fmt = pb[PB_FORMAT];
+    uint32_t cur = (uint32_t)pb[PB_CUR_HI] << 16 | pb[PB_CUR_LO];
+    uint32_t ratio = (uint32_t)pb[PB_RATIO_HI] << 16 | pb[PB_RATIO_LO];
+    uint32_t bytes = fmt == FMT_ADPCM ? cur >> 1 : fmt == FMT_PCM16 ? cur * 2u : cur;
+    if (fmt != FMT_ADPCM && fmt != FMT_PCM16 && fmt != FMT_PCM8) return 0;
+    if (!ratio || ratio > (16u << 16)) return 0;
+    return phys(bytes, 1) != NULL;
+}
+
+/* Copia de un PB en el registro (diagnóstico): las primeras voces activas */
+static void dump_pb(uint32_t addr, const uint16_t* pb, const char* why) {
+    if (st.dumps >= 4) return;
+    st.dumps++;
+    fprintf(stderr, "ax: PB %08X (%s):", addr, why);
+    for (int i = 0; i < PB_WORDS; i++) fprintf(stderr, "%s%04X", i % 16 ? " " : "\n  ", pb[i]);
+    fprintf(stderr, "\n");
+}
+
 static void process_pb_list(uint32_t addr) {
-    uint16_t pb[PB_WORDS];
+    uint16_t pb[PB_WORDS], raw[PB_WORDS];
     for (unsigned guard = 0; addr && guard < 512; guard++) {
         uint8_t* p = phys(addr, 0x140);
         if (!p) { st.bad_addr++; return; }
-        for (int i = 0; i < PB_WORDS; i++) pb[i] = be16(p + 2 * i);
+        for (int i = 0; i < PB_WORDS; i++) raw[i] = pb[i] = be16(p + 2 * i);
+        /* Variante sin actualizaciones (AXWii antiguo): todo lo que va desde la
+         * envolvente está 5 palabras antes. Se elige por voz, si cuadra mejor. */
+        int shift = 0;
+        if (pb[PB_RUNNING] && !pb_plausible(pb)) {
+            uint16_t alt[PB_WORDS];
+            memcpy(alt, raw, sizeof alt);
+            for (int i = PB_WORDS - 1; i >= 58; i--) alt[i] = raw[i - 5];
+            for (int i = 53; i < 58; i++) alt[i] = 0;
+            if (pb_plausible(alt)) { memcpy(pb, alt, sizeof pb); shift = 5; st.shifted++; }
+            else {
+                /* ninguna distribución cuadra: no se toca (antes se paraba la voz) */
+                st.implausible++;
+                dump_pb(addr, raw, "voz activa que no cuadra");
+                st.voices++;
+                addr = (uint32_t)raw[PB_NEXT_HI] << 16 | raw[PB_NEXT_LO];
+                continue;
+            }
+        } else if (pb[PB_RUNNING] && st.dumps < 2) {
+            dump_pb(addr, raw, "voz activa");
+        }
         uint32_t upd_addr = (uint32_t)pb[PB_UPD_HI] << 16 | pb[PB_UPD_LO];
         uint16_t nupd[3] = {pb[PB_UPD_NUM], pb[PB_UPD_NUM + 1], pb[PB_UPD_NUM + 2]};
         unsigned upd_i = 0;
@@ -193,6 +236,13 @@ static void process_pb_list(uint32_t addr) {
                 }
             upd_i += nupd[ms];
             process_voice(pb, ms);
+        }
+        if (shift) { /* devolver a su sitio */
+            uint16_t back[PB_WORDS];
+            memcpy(back, raw, sizeof back);
+            for (int i = 0; i < 53; i++) back[i] = pb[i];
+            for (int i = 58; i < PB_WORDS; i++) back[i - 5] = pb[i];
+            memcpy(pb, back, sizeof pb);
         }
         for (int i = 0; i < PB_WORDS; i++) put16(p + 2 * i, pb[i]);
         st.voices++;
@@ -231,6 +281,11 @@ int ax_run_list(uint32_t addr, uint32_t words) {
     if (!lim) max = 64; /* tamaño raro: no leer más allá de lo seguro */
     if (!phys(addr, max * 2u)) return 0;
     st.lists++;
+    if (st.lists == 1) {
+        fprintf(stderr, "ax: primera lista %08X (%u palabras):", addr, max);
+        for (uint32_t k = 0; k < max && k < 40; k++) fprintf(stderr, " %04X", be16(l + 2 * k));
+        fprintf(stderr, "\n");
+    }
     uint32_t i = 0;
 #define ARG(n) (i + (n) <= max ? 1 : 0)
     while (i < max) {

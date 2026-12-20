@@ -18,6 +18,7 @@
 #include "gx_tex.h"
 
 #include <GLES3/gl3.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -394,10 +395,38 @@ static void note_i8(uint32_t addr, unsigned w, unsigned h, int uploaded) {
 void gx_debug_textures(char* out, size_t cap) {
     size_t at = 0;
     out[0] = 0;
-    for (unsigned i = 0; i < big_i8_n && at + 48 < cap; i++)
-        at += (size_t)snprintf(out + at, cap - at, " %08X %ux%u usos %u subidas %u;", big_i8[i].addr, big_i8[i].w,
-                               big_i8[i].h, big_i8[i].binds, big_i8[i].uploads);
+    for (unsigned i = 0; i < big_i8_n && at + 80 < cap; i++) {
+        /* contenido actual en RAM: mínimo, máximo y una huella corta */
+        uint32_t n = (uint32_t)big_i8[i].w * big_i8[i].h;
+        const uint8_t* p = gx_guest_range(big_i8[i].addr, n);
+        unsigned lo = 255, hi = 0;
+        uint64_t h = 0;
+        if (p) {
+            for (uint32_t k = 0; k < n; k += 7) { if (p[k] < lo) lo = p[k]; if (p[k] > hi) hi = p[k]; }
+            h = gx_hash64(p, n, 1);
+        }
+        at += (size_t)snprintf(out + at, cap - at, " %08X %ux%u usos %u subidas %u [%u-%u %04X];", big_i8[i].addr,
+                               big_i8[i].w, big_i8[i].h, big_i8[i].binds, big_i8[i].uploads, p ? lo : 0u, p ? hi : 0u,
+                               (unsigned)(h & 0xFFFF));
+    }
     big_i8_n = 0;
+}
+
+/* Rastro de un cuadro (0.2.39): copias del EFB y uso de sus texturas, en
+ * los cuadros 1000-4000, para entender el rectángulo negro del título */
+static int ftrace_on;
+static char ftrace[8192];
+static size_t ftrace_len;
+static unsigned ftrace_draws0;
+static uint32_t ftrace_last_use;
+static void ftrace_add(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void ftrace_add(const char* fmt, ...) {
+    if (!ftrace_on || ftrace_len + 200 >= sizeof ftrace) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(ftrace + ftrace_len, sizeof ftrace - ftrace_len, fmt, ap);
+    va_end(ap);
+    if (n > 0) ftrace_len += (size_t)n;
 }
 
 static GLuint bind_texture(unsigned map) {
@@ -414,6 +443,10 @@ static GLuint bind_texture(unsigned map) {
     if (e->tex && e->addr == addr && e->from_efb && efb_copy_still_valid(e)) {
         /* copia del EFB: ya vive en la GPU */
         e->used_frame = gx.frame;
+        if (ftrace_on && ftrace_last_use != addr) {
+            ftrace_last_use = addr;
+            ftrace_add(" [%u dib] usa %08X", pn_gpu_stats.draws - ftrace_draws0, addr);
+        }
         glBindTexture(GL_TEXTURE_2D, e->tex);
     } else {
         size_t gsize = gx_tex_guest_size(fmt, w, h);
@@ -851,6 +884,10 @@ static void maybe_capture(int x, int y, int w, int h) {
 }
 
 static void present_xfb(int sx, int sy, int sw, int sh) {
+    if (ftrace_on) {
+        fprintf(stderr, "gx: cuadro %u:%s [%u dib] XFB (%d,%d %dx%d)\n", (unsigned)pn_gpu_stats.frames + 1u, ftrace,
+                pn_gpu_stats.draws - ftrace_draws0, sx, sy, sw, sh);
+    }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, efb_fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     const GLenum color = GL_COLOR;
@@ -874,6 +911,12 @@ static void present_xfb(int sx, int sy, int sw, int sh) {
     gx.frame++;
     pn_gpu_stats.frames++;
     gx.dirty |= GX_DIRTY_SCISSOR | GX_DIRTY_VIEWPORT;
+    unsigned nf = (unsigned)pn_gpu_stats.frames + 1u;
+    ftrace_on = nf == 1000u || nf == 2000u || nf == 3000u || nf == 4000u;
+    ftrace_len = 0;
+    ftrace[0] = 0;
+    ftrace_draws0 = pn_gpu_stats.draws;
+    ftrace_last_use = 0;
 }
 
 static void gles_efb_copy(void) {
@@ -890,6 +933,9 @@ static void gles_efb_copy(void) {
     } else {
         /* a textura: queda en la GPU con la dirección de destino como clave */
         int half = GX_BITS(trig, 9, 1);
+        ftrace_add(" [%u dib] copia (%d,%d %dx%d)->%08X fmt %u%s%s", pn_gpu_stats.draws - ftrace_draws0, sx, sy, sw, sh,
+                   dest, GX_BITS(trig, 3, 4), half ? " mitad" : "", GX_BITS(trig, 11, 1) ? " borra" : "");
+        ftrace_last_use = 0;
         int tw = half ? sw / 2 : sw, th = half ? sh / 2 : sh;
         TexEntry* e = tex_slot(dest);
         if (e->tex && (!e->from_efb || e->w != (unsigned)tw || e->h != (unsigned)th)) tex_free(e);

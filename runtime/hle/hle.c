@@ -383,6 +383,14 @@ int hle_decode_cb_slot(uint32_t f, uint32_t* base, uint32_t* stride) { return de
 static int ex_state; /* 0 sin buscar, 1 encontrada, -1 no */
 static uint32_t ex_base, ex_stride;
 static uint64_t calib_t0;
+/* Plan B (0.2.39): en la PRIMERA llamada a la retrollamada con código 1,
+ * on_0x57 pone m_ex[0].field_0x57 de 0 a 1. Se fotografía la zona de datos
+ * del DOL antes y después y el único byte que pasó de 0 a 1 es ese campo. */
+#define EX_SNAP_LO 0x804C0000u
+#define EX_SNAP_HI 0x806A0000u
+static uint8_t* ex_snap;
+static int ex_diff_state; /* 0 sin hacer, 1 encontrado, -1 no */
+static uint32_t ex_diff_field;
 
 int hle_find_ex_array(uint32_t cb, uint32_t* base, uint32_t* stride) {
     uint32_t addr[8], st[8];
@@ -411,19 +419,81 @@ int hle_find_ex_array(uint32_t cb, uint32_t* base, uint32_t* stride) {
     return 1;
 }
 
+static void ex_snapshot_before(void) {
+    if (ex_diff_state || ex_snap) return;
+    ex_snap = malloc(EX_SNAP_HI - EX_SNAP_LO);
+    if (ex_snap) memcpy(ex_snap, pn_host(EX_SNAP_LO), EX_SNAP_HI - EX_SNAP_LO);
+    else ex_diff_state = -1;
+}
+static void ex_snapshot_after(void) {
+    if (ex_diff_state || !ex_snap) return;
+    const uint8_t* now = pn_host(EX_SNAP_LO);
+    uint32_t hits[16], n = 0;
+    for (uint32_t i = 0; i < EX_SNAP_HI - EX_SNAP_LO; i++)
+        if (ex_snap[i] == 0 && now[i] == 1) { if (n < 16) hits[n] = EX_SNAP_LO + i; n++; }
+    free(ex_snap);
+    ex_snap = NULL;
+    /* el constructor de ex_c deja field_0x50 = true y mNeedMplsCalibration
+     * (+0x4E) = true: sirve para descartar otros bytes si cambió más de uno */
+    uint32_t pick = 0, good = 0;
+    for (uint32_t k = 0; k < n && k < 16; k++) {
+        uint32_t b = hits[k] - 0x57u;
+        if (hits[k] >= EX_SNAP_LO + 0x57u && *pn_host(b + 0x50) == 1 && *pn_host(b + 0x4E) == 1) { pick = hits[k]; good++; }
+    }
+    if (good == 1) { ex_diff_state = 1; ex_diff_field = pick; }
+    else ex_diff_state = -1;
+    fprintf(stderr, "hle: la retrollamada de MotionPlus cambió %u byte(s) de 0 a 1%s", n, n ? ":" : "");
+    for (uint32_t k = 0; k < n && k < 4; k++) fprintf(stderr, " %08X", hits[k]);
+    fprintf(stderr, " (%u con forma de dPad::ex_c)\n", good);
+}
+
+/* Estado de dPad::ex_c de la consola 0 en el registro cuando cambia */
+static void ex_watch(CPUState* c) {
+    static uint8_t last[0x60];
+    static int have;
+    static unsigned lines;
+    if (lines >= 60) return;
+    const uint8_t* e = pn_host(ex_base);
+    static const uint8_t offs[] = {0x24, 0x30, 0x40, 0x47, 0x48, 0x4E, 0x52, 0x54, 0x55, 0x56, 0x57, 0x5B};
+    int changed = !have;
+    for (unsigned k = 0; k < sizeof offs; k++)
+        if (memcmp(last + offs[k], e + offs[k], 4) != 0) changed = 1;
+    if (!changed) return;
+    memcpy(last, e, sizeof last);
+    have = 1;
+    lines++;
+    float work;
+    uint32_t w = R32(ex_base + 0x40);
+    memcpy(&work, &w, 4);
+    fprintf(stderr, "dpad: t=%.1fs sonda %d tipo %u calibrando %u trabajo %.3f f48 %d necesita %u mpls %u f54-57 %u%u%u%u f5B %u\n",
+            (double)c->timebase / 60750000.0, (int32_t)R32(ex_base + 0x24), R32(ex_base + 0x30), e[0x47], (double)work,
+            (int32_t)R32(ex_base + 0x48), e[0x4E], e[0x52], e[0x54], e[0x55], e[0x56], e[0x57], e[0x5B]);
+}
+
 static void mpls_calibration(CPUState* c) {
     if (mpls_slot_state != 1) return;
     if (ex_state == 0) {
         uint32_t cb = R32(mpls_slot_base);
         if ((cb & 0xF0000003u) != 0x80000000u) return;
-        ex_state = hle_find_ex_array(cb, &ex_base, &ex_stride) ? 1 : -1;
-        if (ex_state == 1)
+        if (hle_find_ex_array(cb, &ex_base, &ex_stride)) {
+            ex_state = 1;
             fprintf(stderr, "hle: dPad::ex_c::m_ex en %08X (tamaño %u): calibración de la MotionPlus simulada\n",
                     ex_base, ex_stride);
-        else
+        } else if (ex_diff_state == 1) {
+            ex_state = 1;
+            ex_base = ex_diff_field - 0x57u;
+            ex_stride = 0;
+            fprintf(stderr, "hle: dPad::ex_c::m_ex[0] en %08X (por el byte que cambió la retrollamada): "
+                            "calibración de la MotionPlus simulada\n", ex_base);
+        } else if (ex_diff_state == -1) {
+            ex_state = -1;
             fprintf(stderr, "hle: no se encontró dPad::ex_c::m_ex desde la retrollamada %08X: sin calibración simulada\n", cb);
+        } else {
+            return; /* la foto aún no está */
+        }
     }
     if (ex_state != 1) return;
+    ex_watch(c);
     uint32_t e = ex_base; /* canal 0 */
     if (!*pn_host(e + 0x47)) { calib_t0 = 0; return; }
     uint64_t tb = c->timebase ? c->timebase : 1;
@@ -453,7 +523,9 @@ static void mpls_config_done(CPUState* c) {
     uint32_t cb = R32(mpls_slot_base); /* canal 0 */
     if ((cb & 0xF0000003u) != 0x80000000u) return;
     static unsigned calls;
+    if (!calls) ex_snapshot_before();
     int ok = pn_call_guest(c, cb, 0, 1);
+    if (!calls) ex_snapshot_after();
     if (calls < 3) {
         calls++;
         fprintf(stderr, "hle: MotionPlus configurada: retrollamada %08X(0, 1) %s\n", cb, ok ? "hecha" : "FALLÓ");
@@ -516,6 +588,9 @@ int hle_load_hooks(const char* path) {
     mpls_slot_state = 0;
     ex_state = 0;
     calib_t0 = 0;
+    ex_diff_state = 0;
+    free(ex_snap);
+    ex_snap = NULL;
     while (fscanf(f, "%127s %lx", name, &addr) == 2) {
         for (unsigned k = 0; k < sizeof known / sizeof known[0]; k++)
             if (!strcmp(known[k].name, name) && nhooks < 64) {

@@ -129,6 +129,19 @@ static void test_ax(void) {
     CHECK(r16p(pb + 2 * 8) == 0);
     CHECK(ax_stats()->ended == 1);
     CHECK((int16_t)r16p(lr + 4 * 95 + 2) == 0); /* tras el final, silencio */
+    /* variante sin actualizaciones: desde la envolvente, 5 palabras antes */
+    for (uint32_t i = 0; i < 0x140; i += 2) w16p(pb + i, 0);
+    w16p(pb + 2 * 4, 1); w16p(pb + 2 * 7, 3); w16p(pb + 2 * 8, 1);
+    w16p(pb + 2 * 10, 0x8000); w16p(pb + 2 * 12, 0x4000);
+    w16p(pb + 2 * 53, 0x7FFF); w16p(pb + 2 * 56, 0x0A);
+    w16p(pb + 2 * 59, (uint16_t)(end >> 16)); w16p(pb + 2 * 60, (uint16_t)end);
+    w16p(pb + 2 * 61, (uint16_t)(cur >> 16)); w16p(pb + 2 * 62, (uint16_t)cur);
+    w16p(pb + 2 * 83, 1);
+    CHECK(ax_run_list(list, sizeof cmds / 2) == 1);
+    uint32_t c3 = (uint32_t)r16p(pb + 2 * 61) << 16 | r16p(pb + 2 * 62);
+    CHECK(c3 == cur + 96);
+    CHECK((int16_t)r16p(lr + 4 * 10 + 2) == 999);
+    CHECK(ax_stats()->shifted >= 1);
     (void)sur;
 }
 
