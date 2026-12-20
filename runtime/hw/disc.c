@@ -147,7 +147,12 @@ int disc_open(const char* p) {
     return 0;
 }
 
+static const Span* last_span;
+static unsigned files_logged;
+unsigned long long disc_reads, disc_bytes;
 int disc_read(uint64_t off, void* dst, uint32_t size) {
+    disc_reads++;
+    disc_bytes += size;
     if (iso) {
         if (fseeko(iso, (off_t)off, SEEK_SET) != 0) return -1;
         return fread(dst, 1, size, iso) == size ? 0 : -1;
@@ -160,6 +165,16 @@ int disc_read(uint64_t off, void* dst, uint32_t size) {
         while (lo < hi) { unsigned mid = (lo + hi) / 2; if (spans[mid].offset <= off) lo = mid + 1; else hi = mid; }
         if (lo == 0) { memset(out, 0, size); return -1; }
         Span* s = &spans[lo - 1];
+        if (off < s->offset + s->size && s != last_span) {
+            /* qué archivo del disco lee el juego: si la carga se queda en
+             * negro, el último de la lista es donde se atascó */
+            last_span = s;
+            if (files_logged < 400u) {
+                const char* rel = strstr(s->path, "/files/");
+                fprintf(stderr, "disco: %s\n", rel ? rel + 7 : s->path);
+                if (++files_logged == 400u) fprintf(stderr, "disco: (no se registran más archivos)\n");
+            }
+        }
         if (off >= s->offset + s->size) { /* hueco entre archivos: ceros */
             uint64_t next = lo < nspans ? spans[lo].offset : off + size;
             uint32_t gap = (uint32_t)((next - off) < size ? (next - off) : size);

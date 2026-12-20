@@ -641,6 +641,15 @@ static int open_device(const char* path, uint32_t mode) {
     char host[1200];
     if (nand_path(path, host, sizeof host)) return FS_ENOENT;
     FILE* f = fopen(host, mode & 2 ? "r+b" : "rb");
+    {
+        /* partidas y archivos de la NAND que el juego abre (las primeras 100) */
+        static unsigned nand_logged;
+        if (nand_logged < 100u) {
+            nand_logged++;
+            fprintf(stderr, "nand: abre %s (%s) -> %s\n", path, mode & 2 ? "escritura" : "lectura",
+                    f ? "existe" : "no existe");
+        }
+    }
     if (!f) return FS_ENOENT;
     int fd = new_fd(D_FILE);
     if (fd < 0) { fclose(f); return fd; }

@@ -21,6 +21,11 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.29: tras la advertencia de la correa SOUP01 dibuja solo 2 primitivas por cuadro (el
+  fundido a negro) y casi todo el CPU está en el hilo ocioso: la carga del título no termina.
+  Diagnóstico: cada archivo del disco que se lee (`disco:`), cada archivo de la NAND que se abre
+  (`nand:`), lecturas y KiB por latido, hilos del juego cuando casi no se dibuja, y los primeros
+  botones pulsados con su nombre SDL y el botón de Wii que recibe el juego (`entrada:`)
 - [x] 0.2.28: SOUP01 ya corre a velocidad completa (25 cuadros/s, 50 VI/s) pero tras el aviso de
   salud la pantalla queda negra. Diagnóstico de render: el latido añade dibujos, lotes,
   programas (nuevos/de caché/fallidos/sin programa), texturas subidas y copias por intervalo, y

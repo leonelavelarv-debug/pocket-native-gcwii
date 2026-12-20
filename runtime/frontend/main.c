@@ -254,6 +254,30 @@ static void poll_wii(void) {
     w.ry = -axisf(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY));
     if (SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 16000) w.pointer_mode = 1;
     if (SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16000) w.buttons |= WB_1;
+    {
+        /* los primeros botones pulsados: nombre SDL y lo que recibe el juego,
+         * para comprobar la asignación de la consola */
+        static unsigned prev_mask, logged;
+        unsigned mask = 0;
+        for (int i = 0; i < SDL_CONTROLLER_BUTTON_MAX && i < 32; i++)
+            if (SDL_GameControllerGetButton(pad, (SDL_GameControllerButton)i)) mask |= 1u << i;
+        unsigned down = mask & ~prev_mask;
+        prev_mask = mask;
+        for (int i = 0; i < 32 && down && logged < 40u; i++)
+            if (down & (1u << i)) {
+                logged++;
+                const char* nm = SDL_GameControllerGetStringForButton((SDL_GameControllerButton)i);
+                char names[96] = "";
+                static const struct { unsigned bit; const char* n; } wb[] = {
+                    {WB_A, " A"}, {WB_B, " B"}, {WB_1, " 1"}, {WB_2, " 2"}, {WB_PLUS, " +"}, {WB_MINUS, " -"},
+                    {WB_HOME, " HOME"}, {WB_Z, " Z"}, {WB_C, " C"}, {WB_UP, " arriba"}, {WB_DOWN, " abajo"},
+                    {WB_LEFT, " izq"}, {WB_RIGHT, " der"}};
+                for (unsigned k = 0; k < sizeof wb / sizeof wb[0]; k++)
+                    if (w.buttons & wb[k].bit) strncat(names, wb[k].n, sizeof names - strlen(names) - 1);
+                fprintf(stderr, "entrada: botón SDL %s -> Wii%s%s%s\n", nm ? nm : "?", names[0] ? names : " (nada)",
+                        w.shake_remote ? " +sacudir mando" : "", w.shake_nunchuk ? " +sacudir nunchuk" : "");
+            }
+    }
     hle_set_wii_input(&w);
 }
 
@@ -361,7 +385,17 @@ static void heartbeat(void) {
                 now_s.programs_loaded - prev.programs_loaded, now_s.program_failures - prev.program_failures,
                 now_s.draws_without_program - prev.draws_without_program, now_s.texture_uploads - prev.texture_uploads,
                 now_s.texture_bytes >> 10, now_s.efb_copies - prev.efb_copies);
+        unsigned frames_iv = now_s.frames - prev.frames, draws_iv = now_s.draws - prev.draws;
         prev = now_s;
+        static unsigned long long r0, b0;
+        unsigned long long r = disc_reads, b = disc_bytes;
+        fprintf(stderr, "  disco: lecturas %llu (+%llu) | %llu KiB (+%llu)\n", r, r - r0, b >> 10, (b - b0) >> 10);
+        r0 = r; b0 = b;
+        /* casi nada que dibujar (pantalla negra, carga): a qué espera cada hilo */
+        if (frames_iv && draws_iv < frames_iv * 4u) {
+            static unsigned dumps;
+            if (dumps < 12u) { dumps++; print_threads(); }
+        }
     }
     {
         static uint64_t t_last;
