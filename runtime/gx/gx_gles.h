@@ -16,6 +16,7 @@ typedef struct PnGlesConfig {
     int efb_copy_to_ram;    /* 1 si el juego lee copias del EFB con la CPU */
     const char* shader_cache_dir; /* binarios de programas y lista de precarga */
     void (*present)(void);  /* el frontend hace el swap */
+    const char* capture_dir; /* capturas BMP de algunos cuadros (diagnóstico); NULL: ninguna */
 } PnGlesConfig;
 
 int gx_gles_init(const PnGlesConfig* cfg);

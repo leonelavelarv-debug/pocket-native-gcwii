@@ -21,6 +21,11 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.28: SOUP01 ya corre a velocidad completa (25 cuadros/s, 50 VI/s) pero tras el aviso de
+  salud la pantalla queda negra. Diagnóstico de render: el latido añade dibujos, lotes,
+  programas (nuevos/de caché/fallidos/sin programa), texturas subidas y copias por intervalo, y
+  se guardan capturas BMP de lo presentado en los cuadros 30, 150, 500 y cada 1000 (hasta 12) en
+  la carpeta de datos del juego
 - [x] 0.2.27: el intérprete de los vectores de excepción acepta MEM2 (y L2 y zonas extra). El
   perfil de 0.2.26 dio pc 0x808 el 100 % del tiempo: el contexto del hilo de SOUP01 está en MEM2,
   el "stw r3, 12(r4)" del vector se rechazaba y el tramo volvía a empezar allí para siempre

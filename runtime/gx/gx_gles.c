@@ -784,6 +784,44 @@ static void gles_draw(const GxDraw* d) {
 }
 
 /* ---- copias del EFB y presentación ----------------------------------------------------- */
+/* Capturas: lo que se manda a la pantalla en los cuadros 30, 150, 500, 1000,
+ * 2000, 3000... (hasta 12) como captura-NNNNN.bmp. Sirve para ver qué dibuja
+ * el juego cuando la consola muestra negro o algo raro. */
+static void write_bmp(const char* path, const uint8_t* rgba, int w, int h) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    unsigned row = (unsigned)(w * 3 + 3) & ~3u, size = 54u + row * (unsigned)h;
+    uint8_t hd[54] = {'B', 'M'};
+    hd[2] = (uint8_t)size; hd[3] = (uint8_t)(size >> 8); hd[4] = (uint8_t)(size >> 16); hd[5] = (uint8_t)(size >> 24);
+    hd[10] = 54; hd[14] = 40;
+    hd[18] = (uint8_t)w; hd[19] = (uint8_t)(w >> 8); hd[22] = (uint8_t)h; hd[23] = (uint8_t)(h >> 8);
+    hd[26] = 1; hd[28] = 24;
+    fwrite(hd, 1, sizeof hd, f);
+    uint8_t* line = calloc(1, row);
+    for (int y = 0; y < h && line; y++) { /* glReadPixels ya da la fila de abajo primero, como BMP */
+        const uint8_t* src = rgba + (size_t)y * (size_t)w * 4u;
+        for (int x = 0; x < w; x++) { line[x * 3] = src[x * 4 + 2]; line[x * 3 + 1] = src[x * 4 + 1]; line[x * 3 + 2] = src[x * 4]; }
+        fwrite(line, 1, row, f);
+    }
+    free(line);
+    fclose(f);
+}
+static void maybe_capture(int x, int y, int w, int h) {
+    static unsigned taken;
+    unsigned f = (unsigned)pn_gpu_stats.frames + 1u;
+    int due = f == 30u || f == 150u || f == 500u || (f % 1000u == 0u);
+    if (!cfg.capture_dir || !due || taken >= 12u || w <= 0 || h <= 0) return;
+    uint8_t* px = malloc((size_t)w * (size_t)h * 4u);
+    if (!px) return;
+    glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    char path[600];
+    snprintf(path, sizeof path, "%s/captura-%05u.bmp", cfg.capture_dir, f);
+    write_bmp(path, px, w, h);
+    free(px);
+    taken++;
+    fprintf(stderr, "gx: captura del cuadro %u en %s\n", f, path);
+}
+
 static void present_xfb(int sx, int sy, int sw, int sh) {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, efb_fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
@@ -801,6 +839,8 @@ static void present_xfb(int sx, int sy, int sw, int sh) {
     /* el EFB tiene la fila 0 arriba: se voltea al copiar a pantalla */
     glBlitFramebuffer((GLint)(sx * s), (GLint)(sy * s), (GLint)((sx + sw) * s), (GLint)((sy + sh) * s),
                       dx, dy + dh, dx + dw, dy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    maybe_capture(dx, dy, dw, dh);
     glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
     if (cfg.present) cfg.present();
     gx.frame++;

@@ -352,6 +352,18 @@ static void heartbeat(void) {
             pn_gpu_stats.frames, pn_gpu_stats.efb_copies, (unsigned long long)pn_idle_skips);
     last_disp = d;
     {
+        /* qué dibuja la GPU en este intervalo (diferencias con el latido anterior) */
+        static PnGpuStats prev;
+        PnGpuStats now_s = pn_gpu_stats;
+        fprintf(stderr, "  render: dibujos %u lotes %u | programas %u nuevos %u fallidos %u sin programa %u"
+                        " | texturas subidas %u (%zu KiB en GPU) | copias %u\n",
+                now_s.draws - prev.draws, now_s.batches - prev.batches, now_s.programs_compiled - prev.programs_compiled,
+                now_s.programs_loaded - prev.programs_loaded, now_s.program_failures - prev.program_failures,
+                now_s.draws_without_program - prev.draws_without_program, now_s.texture_uploads - prev.texture_uploads,
+                now_s.texture_bytes >> 10, now_s.efb_copies - prev.efb_copies);
+        prev = now_s;
+    }
+    {
         static uint64_t t_last;
         uint64_t span = t_last ? t - t_last : 5000000000ull;
         t_last = t;
@@ -521,6 +533,7 @@ int main(int argc, char** argv) {
 
     PnGlesConfig gc = {.screen_w = w, .screen_h = h, .efb_scale = scale, .texture_cache_mb = 96, .present = present};
     if (data) { snprintf(path, sizeof path, "%s/shaders", data); gc.shader_cache_dir = strdup(path); }
+    if (data) gc.capture_dir = strdup(data);
     if (gx_gles_init(&gc)) return 1;
     gles = gx_gles_backend();
     bridge = *gles;
