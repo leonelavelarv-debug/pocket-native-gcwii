@@ -86,6 +86,21 @@ static void test_fifo_and_vertices(void) {
     CHECK(last_pos[0][0] == 1.0f && last_pos[0][1] == -2.0f && last_pos[0][2] == 3.0f);
     CHECK(last_col[0][0] == 255 && last_col[0][1] == 0 && last_col[0][3] == 255);
 
+    /* caché de arreglos (0.2.42): varios vértices del mismo arreglo, y uno que se sale de la RAM */
+    n = 0;
+    { int16_t p2[3] = {32, 64, -16};
+      for (int i = 0; i < 3; i++) { ram[0x1000 + 9 * 6 + 2 * i] = (uint8_t)(p2[i] >> 8); ram[0x1000 + 9 * 6 + 2 * i + 1] = (uint8_t)p2[i]; } }
+    b8(GX_POINTS | 1); b16(3); b16(5); b8(7); b16(9); b8(7); b16(5); b8(7);
+    gx_fifo_feed(cmd, n);
+    CHECK(last_pos[0][0] == 1.0f && last_pos[0][2] == 3.0f);
+    CHECK(last_pos[1][0] == 2.0f && last_pos[1][1] == 4.0f && last_pos[1][2] == -1.0f);
+    CHECK(last_pos[2][1] == -2.0f);
+    cp(0xA0, (uint32_t)sizeof(ram) - 40); /* el índice 9 cae fuera: sin lectura, sin caída */
+    n = 0;
+    b8(GX_POINTS | 1); b16(2); b16(1); b8(7); b16(9); b8(7);
+    gx_fifo_feed(cmd, n);
+    cp(0xA0, 0x1000);
+
     /* lista de pantalla en RAM: un BP de máscara + escritura enmascarada */
     gx.bp[0xC0] = 0xABCDEF;
     uint8_t* dl = ram + 0x3000;

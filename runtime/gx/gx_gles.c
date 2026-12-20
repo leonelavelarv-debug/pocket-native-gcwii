@@ -42,6 +42,48 @@ static uint8_t tev_konst[4][4];
 #define IBO_SIZE (2u << 20)
 static size_t vbo_pos, ibo_pos;
 
+/* ---- búfer de vértices persistente (0.2.42) -------------------------------------------
+ * En el título de Skyward Sword cada lote costaba ~60 µs, casi todo en los dos
+ * glMapBufferRange/glUnmapBuffer. Con GL_EXT_buffer_storage (la Mali-G31 lo
+ * tiene) los búferes se mapean una vez y se escriben directamente; cada octavo
+ * del búfer lleva una valla para no pisar datos que la GPU aún no ha leído.
+ * Sin la extensión se sigue como antes. */
+#define PN_MAP_PERSISTENT 0x0040u
+#define PN_MAP_COHERENT 0x0080u
+#define PRING_SEGS 8u
+#define PRING_V (32u << 20) /* 8 octavos de 4 MiB */
+#define PRING_I (8u << 20)
+typedef struct { uint8_t* ptr; size_t size, pos; GLsync fence[PRING_SEGS]; } PRing;
+static int persistent;
+static PRing pr_v, pr_i;
+static uint64_t pring_waits;
+static void* pring_alloc(PRing* r, size_t need, size_t* off) {
+    size_t seg = r->size / PRING_SEGS;
+    if (need > seg) return NULL;
+    r->pos = (r->pos + 3u) & ~(size_t)3u; /* atributos alineados a 4 */
+    size_t cur = r->pos / seg;
+    if (r->pos + need > (cur + 1) * seg || r->pos + need > r->size) {
+        /* el cuarto actual se cierra con una valla y se pasa al siguiente */
+        if (r->fence[cur]) glDeleteSync(r->fence[cur]);
+        r->fence[cur] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        size_t next = (cur + 1) % PRING_SEGS;
+        if (r->fence[next]) {
+            GLenum st = glClientWaitSync(r->fence[next], GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+            if (st == GL_TIMEOUT_EXPIRED) {
+                pring_waits++;
+                for (int k = 0; k < 20 && st == GL_TIMEOUT_EXPIRED; k++)
+                    st = glClientWaitSync(r->fence[next], GL_SYNC_FLUSH_COMMANDS_BIT, 50000000u);
+            }
+            glDeleteSync(r->fence[next]);
+            r->fence[next] = 0;
+        }
+        r->pos = next * seg;
+    }
+    *off = r->pos;
+    r->pos += need;
+    return r->ptr + *off;
+}
+
 static void* stream_map(GLenum target, GLuint buf, size_t size, size_t* pos, size_t need) {
     glBindBuffer(target, buf);
     GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT;
@@ -700,6 +742,7 @@ static inline uint64_t gx_now(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
+uint64_t gx_debug_ring_waits(void) { uint64_t w = pring_waits; pring_waits = 0; return w; }
 void gx_debug_times(uint64_t* flush, uint64_t* bind, uint64_t* copy, uint64_t* present, unsigned* binds) {
     *flush = t_flush_ns; *bind = t_bind_ns; *copy = t_copy_ns; *present = t_present_ns; *binds = n_bind;
     t_flush_ns = t_bind_ns = t_copy_ns = t_present_ns = 0;
@@ -743,6 +786,24 @@ static void flush_batch(void) {
     t_flush_ns += gx_now() - t0;
 }
 static void flush_batch_inner(void) {
+    if (persistent && batch.active && batch.indices && batch.vbytes) {
+        size_t ib = (size_t)batch.indices * 2, voff, ioff;
+        uint8_t* v = pring_alloc(&pr_v, batch.vbytes, &voff);
+        uint8_t* i = v ? pring_alloc(&pr_i, ib, &ioff) : NULL;
+        if (v && i) {
+            memcpy(v, stage_v, batch.vbytes);
+            memcpy(i, stage_i, ib);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo);
+            bind_attributes(&batch.fmt, voff);
+            GLenum mode = batch.cls == CLASS_TRIS ? GL_TRIANGLES : batch.cls == CLASS_LINES ? GL_LINES : GL_POINTS;
+            glDrawElements(mode, (GLsizei)batch.indices, GL_UNSIGNED_SHORT, (const void*)ioff);
+            pn_gpu_stats.batches++;
+        }
+        batch.active = 0;
+        batch.vbytes = 0;
+        batch.verts = batch.indices = 0;
+        return;
+    }
     if (batch.active && batch.indices && batch.vbytes) {
         size_t ib = (size_t)batch.indices * 2;
         void* v = stream_map(GL_ARRAY_BUFFER, vbo, VBO_SIZE, &vbo_pos, batch.vbytes);
@@ -847,11 +908,12 @@ static void gles_draw(const GxDraw* d) {
     unsigned nidx = index_count(d->primitive, d->count);
     if (!nidx) return;
     size_t vbytes = (size_t)d->count * d->fmt->stride;
-    if (vbytes > VBO_SIZE || (size_t)nidx * 2 > IBO_SIZE) return; /* no cabe ni solo */
+    const size_t vmax = persistent ? PRING_V / PRING_SEGS : VBO_SIZE, imax = persistent ? PRING_I / PRING_SEGS : IBO_SIZE;
+    if (vbytes > vmax || (size_t)nidx * 2 > imax) return; /* no cabe ni solo */
     /* ¿se puede añadir al lote actual? mismo estado, mismo formato completo, misma clase */
     int join = batch.active && gx.dirty == 0 && !psu_dirty && batch.cls == cls && same_format(&batch.fmt, d->fmt) &&
-               batch.verts + d->count <= 65535 && batch.vbytes + vbytes <= VBO_SIZE &&
-               ((size_t)batch.indices + nidx) * 2 <= IBO_SIZE;
+               batch.verts + d->count <= 65535 && batch.vbytes + vbytes <= vmax &&
+               ((size_t)batch.indices + nidx) * 2 <= imax;
     if (!join) {
         flush_batch();
         uint64_t tb = gx_now();
@@ -1078,6 +1140,38 @@ int gx_gles_init(const PnGlesConfig* c) {
     glGenBuffers(1, &ibo);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, IBO_SIZE, NULL, GL_STREAM_DRAW);
+    {
+        const char* ext = (const char*)glGetString(GL_EXTENSIONS);
+        typedef void (*BufferStorageFn)(GLenum, GLsizeiptr, const void*, GLbitfield);
+        BufferStorageFn bs = (ext && strstr(ext, "GL_EXT_buffer_storage") && cfg.get_proc)
+                                 ? (BufferStorageFn)cfg.get_proc("glBufferStorageEXT") : NULL;
+        if (bs) {
+            GLbitfield fl = GL_MAP_WRITE_BIT | PN_MAP_PERSISTENT | PN_MAP_COHERENT;
+            GLuint nv, ni;
+            glGenBuffers(1, &nv);
+            glBindBuffer(GL_ARRAY_BUFFER, nv);
+            bs(GL_ARRAY_BUFFER, PRING_V, NULL, fl);
+            void* pv = glMapBufferRange(GL_ARRAY_BUFFER, 0, PRING_V, fl);
+            glGenBuffers(1, &ni);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ni);
+            bs(GL_ELEMENT_ARRAY_BUFFER, PRING_I, NULL, fl);
+            void* pi = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, PRING_I, fl);
+            if (pv && pi && glGetError() == GL_NO_ERROR) {
+                glDeleteBuffers(1, &vbo);
+                glDeleteBuffers(1, &ibo);
+                vbo = nv; ibo = ni;
+                pr_v.ptr = pv; pr_v.size = PRING_V;
+                pr_i.ptr = pi; pr_i.size = PRING_I;
+                persistent = 1;
+            } else {
+                glDeleteBuffers(1, &nv);
+                glDeleteBuffers(1, &ni);
+                glBindBuffer(GL_ARRAY_BUFFER, vbo);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+            }
+        }
+        fprintf(stderr, "gx_gles: búferes de vértices %s\n", persistent ? "persistentes (GL_EXT_buffer_storage)" : "con mapeo por lote");
+    }
     glGenBuffers(1, &ubo_vs);
     glGenBuffers(1, &ubo_ps);
     glBindBuffer(GL_UNIFORM_BUFFER, ubo_vs);

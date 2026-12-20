@@ -21,6 +21,12 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.42: el reparto de 0.2.41 en el título dio leer FIFO y vértices 34 %, estado 10 %,
+  lotes GL 23 %, copias del EFB 13 % (~28 000 dibujos, ~640 cambios de estado y ~34 copias por
+  cuadro). Dos optimizaciones: búferes de vértices e índices mapeados una sola vez
+  (GL_EXT_buffer_storage, con vallas por octavo; sin la extensión, como antes) en lugar de dos
+  mapeos por lote, y lectura de vértices indexados con caché de la base de cada arreglo y un
+  switch por atributo en vez de por componente. Nuevo dato "esperas del búfer" en "gpu en %:".
 - [x] 0.2.41: con 0.2.40 ¡el vídeo de la intro se ve (los trazos del pergamino avanzan) y el
   audio mezcla sin errores (cadena rota 0, no cuadran 0, pico hasta 24830)! Pero todo va lento:
   VI a 9-11 por segundo (de 50) en el vídeo y el título. En el vídeo manda la CPU (decodificar

@@ -18,6 +18,7 @@ typedef struct PnGlesConfig {
     const char* shader_cache_dir; /* binarios de programas y lista de precarga */
     void (*present)(void);  /* el frontend hace el swap */
     const char* capture_dir; /* capturas BMP de algunos cuadros (diagnóstico); NULL: ninguna */
+    void* (*get_proc)(const char* name); /* funciones de extensiones (SDL_GL_GetProcAddress); NULL: sin ellas */
 } PnGlesConfig;
 
 int gx_gles_init(const PnGlesConfig* cfg);
@@ -29,6 +30,8 @@ void gx_debug_textures(char* out, size_t cap);
  * estado (programa, texturas), copias del EFB a textura, copia a pantalla (con el
  * intercambio de búferes); binds = cambios de estado (lotes nuevos) */
 void gx_debug_times(uint64_t* flush, uint64_t* bind, uint64_t* copy, uint64_t* present, unsigned* binds);
+/* veces que el búfer persistente tuvo que esperar a la GPU desde la última llamada */
+uint64_t gx_debug_ring_waits(void);
 /* Compila los programas de la lista de precarga (pantalla de carga). */
 int gx_gles_precache(void (*progress)(int done, int total));
 

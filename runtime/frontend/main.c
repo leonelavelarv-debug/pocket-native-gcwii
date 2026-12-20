@@ -472,10 +472,10 @@ static void heartbeat(void) {
                 (unsigned long long)(prof_sleep_ns * 100 / span), (unsigned long long)(prof_gpu_ns * 100 / span),
                 (unsigned long long)(prof_swap_ns * 100 / span), top);
         fprintf(stderr, "  gpu en %%: leer FIFO y vértices %llu | estado %llu (%u cambios) | lotes GL %llu | copias EFB %llu"
-                        " | a pantalla %llu\n",
+                        " | a pantalla %llu | esperas del búfer %llu\n",
                 (unsigned long long)(trest * 100 / span), (unsigned long long)(tb * 100 / span), nb,
                 (unsigned long long)(tf * 100 / span), (unsigned long long)(tc * 100 / span),
-                (unsigned long long)(tp * 100 / span));
+                (unsigned long long)(tp * 100 / span), (unsigned long long)gx_debug_ring_waits());
         prof_sleep_ns = prof_gpu_ns = prof_swap_ns = 0;
         memset(prof_pc, 0, sizeof prof_pc);
         prof_samples = 0;
@@ -628,6 +628,7 @@ int main(int argc, char** argv) {
     PnGlesConfig gc = {.screen_w = w, .screen_h = h, .efb_scale = scale, .texture_cache_mb = 96, .present = present};
     if (data) { snprintf(path, sizeof path, "%s/shaders", data); gc.shader_cache_dir = strdup(path); }
     if (data) gc.capture_dir = strdup(data);
+    gc.get_proc = SDL_GL_GetProcAddress;
     if (data) {
         /* rastreo.txt: tramos "INICIO FIN" en hexadecimal, uno por línea */
         snprintf(path, sizeof path, "%s/rastreo.txt", data);

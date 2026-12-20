@@ -200,6 +200,31 @@ static const uint8_t* indexed(unsigned attr_array, unsigned index) {
     return gx_guest_ptr(gx.cp_array_base[attr_array] + index * gx.cp_array_stride[attr_array]);
 }
 
+/* Caché por llamada de cada arreglo indexado (0.2.42): antes cada atributo de
+ * cada vértice llamaba a gx_guest_ptr (función débil en otro archivo, con sus
+ * comprobaciones de rango). Ahora se guarda la base en el host y hasta qué
+ * desplazamiento ya se comprobó que la memoria es contigua; solo se vuelve a
+ * preguntar al pasar de ese límite (en la práctica, unas pocas veces). */
+typedef struct { const uint8_t* base; uint32_t addr, stride, ok_end; int state; } ArrCache; /* state 0 sin mirar, 1 vale, -1 no */
+static inline const uint8_t* idx_ptr(ArrCache* c, unsigned array, unsigned index, unsigned need) {
+    if (c->state == 0) {
+        c->addr = gx.cp_array_base[array];
+        c->stride = gx.cp_array_stride[array];
+        c->base = gx_guest_ptr(c->addr);
+        c->ok_end = 0;
+        c->state = c->base ? 1 : -1;
+    }
+    if (c->state < 0) return indexed(array, index);
+    uint32_t off = index * c->stride, end = off + need;
+    if (end > c->ok_end) {
+        /* comprobar el último byte: tiene que estar justo donde la base dice */
+        const uint8_t* last = gx_guest_ptr(c->addr + end - 1u);
+        if (last != c->base + end - 1u) return indexed(array, index);
+        c->ok_end = end;
+    }
+    return c->base + off;
+}
+
 size_t gx_decode_vertices(unsigned vat, const uint8_t* src, unsigned count, uint8_t* dst) {
     Plan* pl = plan(vat);
     const unsigned stride = pl->host.stride;
@@ -210,6 +235,8 @@ size_t gx_decode_vertices(unsigned vat, const uint8_t* src, unsigned count, uint
     for (unsigned t = 0; t < 4; t++) def[1 + t] = (uint8_t)GX_BITS(gx.cp_matindex_a, 6 + 6 * t, 6);
     for (unsigned t = 0; t < 4; t++) def[5 + t] = (uint8_t)GX_BITS(gx.cp_matindex_b, 6 * t, 6);
 
+    ArrCache ac[12];
+    memset(ac, 0, sizeof ac);
     for (unsigned v = 0; v < count; v++, dst += stride) {
         if (pl->has_mtx) memcpy(dst + pl->host.offset[PN_VA_MTX], def, 4), memcpy(dst + pl->host.offset[PN_VA_MTX2], def + 4, 4);
         for (unsigned k = 0; k < pl->nsteps; k++) {
@@ -230,7 +257,11 @@ size_t gx_decode_vertices(unsigned vat, const uint8_t* src, unsigned count, uint
             } else {
                 idx = s->mode == GX_INDEX8 ? src[0] : (unsigned)((src[0] << 8) | src[1]);
                 src += index_size(s->mode);
-                p = indexed(array, idx);
+                {
+                    unsigned need = (s->attr == A_CLR0 || s->attr == A_CLR1) ? color_size(s->fmt) : s->comps * comp_size(s->fmt);
+                    if (s->nbt3) need = 3u * comp_size(s->fmt);
+                    p = idx_ptr(&ac[array], array, idx, need);
+                }
                 if (!p) continue;
             }
             uint8_t* o = dst + pl->host.offset[s->dst];
@@ -248,15 +279,31 @@ size_t gx_decode_vertices(unsigned vat, const uint8_t* src, unsigned count, uint
                     if (part) {
                         unsigned j = s->mode == GX_INDEX8 ? src[0] : (unsigned)((src[0] << 8) | src[1]);
                         src += index_size(s->mode);
-                        q = indexed(1, j);
+                        q = idx_ptr(&ac[1], 1, j, 9u * cs);
                         if (!q) continue;
                         q += 3 * cs * part;
                     }
                     for (unsigned c = 0; c < 3; c++) f[3 * part + c] = read_comp(q + c * cs, s->fmt, s->scale);
                 }
             } else {
-                for (unsigned c = 0; c < s->comps; c++) f[c] = read_comp(p + c * cs, s->fmt, s->scale);
-                if (s->mode == GX_DIRECT) src += s->comps * cs;
+                /* el formato no cambia dentro del bucle: un switch por atributo, no por componente */
+                const unsigned n = s->comps;
+                const float sc = s->scale;
+                switch (s->fmt) {
+                case GX_U8: for (unsigned c = 0; c < n; c++) f[c] = (float)p[c] * sc; break;
+                case GX_S8: for (unsigned c = 0; c < n; c++) f[c] = (float)(int8_t)p[c] * sc; break;
+                case GX_U16: for (unsigned c = 0; c < n; c++) f[c] = (float)(uint16_t)((p[2 * c] << 8) | p[2 * c + 1]) * sc; break;
+                case GX_S16: for (unsigned c = 0; c < n; c++) f[c] = (float)(int16_t)((p[2 * c] << 8) | p[2 * c + 1]) * sc; break;
+                default:
+                    for (unsigned c = 0; c < n; c++) {
+                        uint32_t w;
+                        memcpy(&w, p + 4 * c, 4);
+                        w = __builtin_bswap32(w);
+                        memcpy(&f[c], &w, 4);
+                    }
+                    break;
+                }
+                if (s->mode == GX_DIRECT) src += n * cs;
             }
             if (s->attr == A_NRM) {
                 memcpy(o, f, 12);
