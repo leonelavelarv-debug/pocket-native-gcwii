@@ -21,6 +21,20 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.43: con 0.2.42 los búferes persistentes se activaron (0 esperas) pero el título siguió
+  igual (~5 cuadros/s: gpu 85 %, lotes GL 21 %, vértices 40 %). Y la CPU también va al límite
+  (dormida 10 %, VI a ~12/s de 50). Encontrado en el registro: 47 millones de dcbf/dcbi, casi 1 de
+  cada 4 despachos; cada uno salía de la función recompilada. Cambios:
+  - bucles de caché del SDK (dcbX/addi/bdnz) hechos de una vez en el manejador;
+  - registros de CP/XF/BP que se reescriben con el mismo valor ya no marcan estado sucio (menos
+    cortes de lote y menos subidas de uniformes);
+  - sombra del estado GL: solo se manda a GL lo que cambia (PE, viewport, tijera, programa,
+    texturas, parámetros de muestreo, atributos);
+  - uniformes en un anillo persistente con glBindBufferRange y sin subir si son iguales;
+  - dibujo con vértice base (GLES 3.2): los punteros de atributos solo cambian con el formato;
+  - corregido: el anillo podía escribir en el octavo siguiente sin esperar su valla si la
+    posición caía justo en el borde;
+  - nuevas líneas "caché:" y "gpu detalle en %:" en el latido.
 - [x] 0.2.42: el reparto de 0.2.41 en el título dio leer FIFO y vértices 34 %, estado 10 %,
   lotes GL 23 %, copias del EFB 13 % (~28 000 dibujos, ~640 cambios de estado y ~34 copias por
   cuadro). Dos optimizaciones: búferes de vértices e índices mapeados una sola vez

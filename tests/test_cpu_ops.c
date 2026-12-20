@@ -211,6 +211,30 @@ int main(int argc, char** argv) {
     CHECK(c.pc == 0x700 && c.srr0 == 0x80003500u && (c.srr1 & PPC_PROGRAM_PRIV));
     CHECK(c.gpr[5] == 123);
 
+    /* bucle de caché del SDK (0.2.43): dcbf 0,r3 ; addi r3,r3,32 ; bdnz -8 */
+    {
+        const u32 L = 0x80600000u, words[3] = {0x7C0018ACu, 0x38630020u, 0x4200FFF8u};
+        for (int i = 0; i < 3; i++) {
+            u8* q = pn_host(L + 4u * (u32)i);
+            q[0] = (u8)(words[i] >> 24); q[1] = (u8)(words[i] >> 16); q[2] = (u8)(words[i] >> 8); q[3] = (u8)words[i];
+        }
+        c.msr = 0x2032u;
+        c.exception = 0;
+        c.gpr[3] = 0x80100000u;
+        c.ctr = 10;
+        c.downcount = 1000;
+        ppc_fallback_instruction(&c, words[0], L);
+        CHECK(c.pc == L + 4u && c.ctr == 1u && c.gpr[3] == 0x80100000u + 32u * 9u && c.downcount == 1000 - 27);
+        CHECK(pn_cacheloop_stats.loops == 1 && pn_cacheloop_stats.lines == 9);
+        /* sin la forma del bucle: una sola línea, como antes */
+        u8* q = pn_host(L + 8u);
+        q[0] = 0x4E; q[1] = 0x80; q[2] = 0x00; q[3] = 0x20; /* blr */
+        c.gpr[3] = 0x80100000u;
+        c.ctr = 10;
+        ppc_fallback_instruction(&c, words[0], L);
+        CHECK(c.pc == L + 4u && c.ctr == 10u && c.gpr[3] == 0x80100000u && pn_cacheloop_stats.loops == 1);
+    }
+
     pn_mem_shutdown();
     if (failures) return 1;
     puts("cpu_ops: instrucciones de caché y código copiado OK");

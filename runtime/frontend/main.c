@@ -378,6 +378,14 @@ static void heartbeat(void) {
             pn_gpu_stats.frames, pn_gpu_stats.efb_copies, (unsigned long long)pn_idle_skips);
     last_disp = d;
     {
+        static unsigned long long prev_ops, prev_loops, prev_lines;
+        unsigned long long ops = pn_cacheop_stats.dcbst + pn_cacheop_stats.dcbf + pn_cacheop_stats.dcbi + pn_cacheop_stats.icbi;
+        unsigned long long lp = pn_cacheloop_stats.loops, ln = pn_cacheloop_stats.lines;
+        fprintf(stderr, "  caché: salidas por dcbf/dcbi/dcbst/icbi %llu | bucles hechos de una vez %llu (%llu líneas saltadas)\n",
+                ops - prev_ops, lp - prev_loops, ln - prev_lines);
+        prev_ops = ops; prev_loops = lp; prev_lines = ln;
+    }
+    {
         /* qué dibuja la GPU en este intervalo (diferencias con el latido anterior) */
         static PnGpuStats prev;
         PnGpuStats now_s = pn_gpu_stats;
@@ -476,6 +484,18 @@ static void heartbeat(void) {
                 (unsigned long long)(trest * 100 / span), (unsigned long long)(tb * 100 / span), nb,
                 (unsigned long long)(tf * 100 / span), (unsigned long long)(tc * 100 / span),
                 (unsigned long long)(tp * 100 / span), (unsigned long long)gx_debug_ring_waits());
+        {
+            static uint64_t prev_vns, prev_vcalls;
+            uint64_t vns = gx_vtx_sampled_ns, vcalls = gx_vtx_sampled_calls;
+            uint64_t vest = (vns - prev_vns) * 16u;
+            prev_vns = vns; prev_vcalls = vcalls;
+            uint64_t td, tu;
+            unsigned uup, usame;
+            gx_debug_times2(&td, &tu, &uup, &usame);
+            fprintf(stderr, "  gpu detalle en %%: leer vértices ~%llu | uniformes %llu (subidos %u, iguales %u) | solo glDraw %llu\n",
+                    (unsigned long long)(vest * 100 / span), (unsigned long long)(tu * 100 / span), uup, usame,
+                    (unsigned long long)(td * 100 / span));
+        }
         prof_sleep_ns = prof_gpu_ns = prof_swap_ns = 0;
         memset(prof_pc, 0, sizeof prof_pc);
         prof_samples = 0;

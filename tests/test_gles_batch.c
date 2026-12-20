@@ -53,7 +53,8 @@ int main(void) {
     if (pn_mem_init(PN_CONSOLE_GAMECUBE)) return 2;
     if (system("rm -rf /tmp/pn_test_shaders && mkdir -p /tmp/pn_test_shaders") != 0) return 2;
     PnGlesConfig cfg = {.screen_w = 64, .screen_h = 64, .efb_scale = 0.5f, .texture_cache_mb = 8,
-                        .shader_cache_dir = "/tmp/pn_test_shaders"};
+                        .shader_cache_dir = "/tmp/pn_test_shaders",
+                        .get_proc = (void* (*)(const char*))eglGetProcAddress};
     if (gx_gles_init(&cfg)) return 2;
     const GxBackend* be = gx_gles_backend();
     gx_init(be);

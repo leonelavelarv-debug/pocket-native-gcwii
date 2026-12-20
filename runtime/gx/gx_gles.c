@@ -37,6 +37,71 @@ static int vsu_dirty = 1, psu_dirty = 1;
 static int16_t tev_reg[4][4];
 static uint8_t tev_konst[4][4];
 
+/* ---- sombra del estado GL (0.2.43) -------------------------------------------------
+ * En el título de Skyward Sword hay ~700 cambios de estado por cuadro y cada
+ * uno volvía a mandar a GL TODO el estado del PE, el viewport, el programa,
+ * las texturas y sus parámetros, aunque no hubiera cambiado. Con el driver de
+ * Mali cada llamada marca estado para revalidar en el siguiente dibujo. Aquí
+ * se recuerda lo último que se mandó y solo se manda lo distinto. Lo que toca
+ * GL fuera de los dibujos (copias del EFB, presentar, compilar programas)
+ * llama a gs_reset() y todo vuelve a "desconocido". */
+static struct {
+    uint8_t depth_test, blend, cull, scissor_test; /* 0 desconocido, 1 apagado, 2 encendido */
+    uint8_t have_depth_func, have_depth_mask, have_cmask, have_beq, have_bfunc, have_front, have_cullface, have_vp, have_sc;
+    uint8_t have_attr;
+    GLenum depth_func, beq, bsrc, bdst, front, cullface;
+    GLboolean depth_mask;
+    uint8_t cmask;
+    GLint vp[4], sc[4];
+    GLuint prog;
+    unsigned active; /* unidad + 1 */
+    GLuint tex[8];
+    uint32_t attr_enabled;
+    uint32_t attr_key, attr_stride;
+    uint8_t attr_offset[16], attr_comp[16];
+    size_t attr_base;
+} gs;
+static void gs_reset(void) { memset(&gs, 0, sizeof gs); }
+static void gs_cap(GLenum cap, uint8_t* slot, int on) {
+    uint8_t v = on ? 2 : 1;
+    if (*slot == v) return;
+    if (on) glEnable(cap); else glDisable(cap);
+    *slot = v;
+}
+static void gs_depth_func(GLenum f) { if (!gs.have_depth_func || gs.depth_func != f) { glDepthFunc(f); gs.depth_func = f; gs.have_depth_func = 1; } }
+static void gs_depth_mask(GLboolean m) { if (!gs.have_depth_mask || gs.depth_mask != m) { glDepthMask(m); gs.depth_mask = m; gs.have_depth_mask = 1; } }
+static void gs_color_mask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+    uint8_t m = (uint8_t)((r ? 1 : 0) | (g ? 2 : 0) | (b ? 4 : 0) | (a ? 8 : 0));
+    if (!gs.have_cmask || gs.cmask != m) { glColorMask(r, g, b, a); gs.cmask = m; gs.have_cmask = 1; }
+}
+static void gs_blend_eq(GLenum e) { if (!gs.have_beq || gs.beq != e) { glBlendEquation(e); gs.beq = e; gs.have_beq = 1; } }
+static void gs_blend_func(GLenum sf, GLenum df) {
+    if (!gs.have_bfunc || gs.bsrc != sf || gs.bdst != df) { glBlendFunc(sf, df); gs.bsrc = sf; gs.bdst = df; gs.have_bfunc = 1; }
+}
+static void gs_front_face(GLenum f) { if (!gs.have_front || gs.front != f) { glFrontFace(f); gs.front = f; gs.have_front = 1; } }
+static void gs_cull_face(GLenum f) { if (!gs.have_cullface || gs.cullface != f) { glCullFace(f); gs.cullface = f; gs.have_cullface = 1; } }
+static void gs_viewport(GLint x, GLint y, GLsizei w, GLsizei h) {
+    if (!gs.have_vp || gs.vp[0] != x || gs.vp[1] != y || gs.vp[2] != w || gs.vp[3] != h) {
+        glViewport(x, y, w, h);
+        gs.vp[0] = x; gs.vp[1] = y; gs.vp[2] = w; gs.vp[3] = h; gs.have_vp = 1;
+    }
+}
+static void gs_scissor(GLint x, GLint y, GLsizei w, GLsizei h) {
+    if (!gs.have_sc || gs.sc[0] != x || gs.sc[1] != y || gs.sc[2] != w || gs.sc[3] != h) {
+        glScissor(x, y, w, h);
+        gs.sc[0] = x; gs.sc[1] = y; gs.sc[2] = w; gs.sc[3] = h; gs.have_sc = 1;
+    }
+}
+static void gs_program(GLuint p) { if (!p || gs.prog != p) { glUseProgram(p); gs.prog = p; } }
+static void gs_active(unsigned unit) { if (gs.active != unit + 1u) { glActiveTexture(GL_TEXTURE0 + unit); gs.active = unit + 1u; } }
+static void gs_bind_tex(unsigned unit, GLuint t) {
+    gs_active(unit);
+    if (gs.tex[unit] != t || !t) { glBindTexture(GL_TEXTURE_2D, t); gs.tex[unit] = t; }
+}
+static void gs_forget_tex(GLuint t) {
+    for (unsigned u = 0; u < 8; u++) if (gs.tex[u] == t) gs.tex[u] = 0;
+}
+
 /* ---- buffers de streaming ------------------------------------------------- */
 #define VBO_SIZE (8u << 20)
 #define IBO_SIZE (2u << 20)
@@ -53,20 +118,31 @@ static size_t vbo_pos, ibo_pos;
 #define PRING_SEGS 8u
 #define PRING_V (32u << 20) /* 8 octavos de 4 MiB */
 #define PRING_I (8u << 20)
-typedef struct { uint8_t* ptr; size_t size, pos; GLsync fence[PRING_SEGS]; } PRing;
+#define PRING_U (16u << 20) /* uniformes: ~4,5 KiB por cambio de matrices */
+typedef struct { uint8_t* ptr; size_t size, pos, cur; GLsync fence[PRING_SEGS]; } PRing;
 static int persistent;
-static PRing pr_v, pr_i;
+static PRing pr_v, pr_i, pr_u;
 static uint64_t pring_waits;
-static void* pring_alloc(PRing* r, size_t need, size_t* off) {
+typedef void (*DrawBaseVertexFn)(GLenum, GLsizei, GLenum, const void*, GLint);
+static DrawBaseVertexFn draw_base_vertex; /* GLES 3.2 / EXT / OES; NULL: sin él */
+static GLuint ubo_ring;
+static GLint ubo_align = 256;
+static int gl_lost = 1; /* el estado GL lo tocó otra cosa: volver a aplicar PE y viewport */
+static uint64_t t_draw_ns, t_ubo_ns;
+static unsigned n_ubo_up, n_ubo_same;
+/* Reserva `need` bytes alineados a `align` (no hace falta que sea potencia de
+ * 2: los vértices se alinean a su tamaño para dibujar con vértice base). Al
+ * pasar de octavo se pone una valla al que se deja y se espera la del
+ * siguiente. 0.2.43: el octavo actual se lleva aparte (antes, si la posición
+ * caía justo en el borde, se escribía en el siguiente sin esperar su valla). */
+static void* pring_alloc(PRing* r, size_t need, size_t align, size_t* off) {
     size_t seg = r->size / PRING_SEGS;
-    if (need > seg) return NULL;
-    r->pos = (r->pos + 3u) & ~(size_t)3u; /* atributos alineados a 4 */
-    size_t cur = r->pos / seg;
-    if (r->pos + need > (cur + 1) * seg || r->pos + need > r->size) {
-        /* el cuarto actual se cierra con una valla y se pasa al siguiente */
-        if (r->fence[cur]) glDeleteSync(r->fence[cur]);
-        r->fence[cur] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-        size_t next = (cur + 1) % PRING_SEGS;
+    if (need + align > seg) return NULL;
+    size_t pos = (r->pos + align - 1u) / align * align;
+    if (pos + need > (r->cur + 1u) * seg) {
+        if (r->fence[r->cur]) glDeleteSync(r->fence[r->cur]);
+        r->fence[r->cur] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        size_t next = (r->cur + 1u) % PRING_SEGS;
         if (r->fence[next]) {
             GLenum st = glClientWaitSync(r->fence[next], GL_SYNC_FLUSH_COMMANDS_BIT, 0);
             if (st == GL_TIMEOUT_EXPIRED) {
@@ -77,11 +153,12 @@ static void* pring_alloc(PRing* r, size_t need, size_t* off) {
             glDeleteSync(r->fence[next]);
             r->fence[next] = 0;
         }
-        r->pos = next * seg;
+        r->cur = next;
+        pos = (next * seg + align - 1u) / align * align;
     }
-    *off = r->pos;
-    r->pos += need;
-    return r->ptr + *off;
+    *off = pos;
+    r->pos = pos + need;
+    return r->ptr + pos;
 }
 
 static void* stream_map(GLenum target, GLuint buf, size_t size, size_t* pos, size_t need) {
@@ -213,6 +290,7 @@ static GLuint build_program(const PnShaderKey* key, uint64_t hash) {
     b = glGetUniformBlockIndex(prog, "PS");
     if (b != GL_INVALID_INDEX) glUniformBlockBinding(prog, b, PN_UBO_PS_BINDING);
     glUseProgram(prog);
+    gs.prog = prog;
     for (int i = 0; i < 8; i++) {
         char name[16];
         snprintf(name, sizeof name, "s_tex[%d]", i);
@@ -228,6 +306,7 @@ static GLuint build_program(const PnShaderKey* key, uint64_t hash) {
  * recargar sea barato. Queda anotado en el registro. */
 static void program_table_flush(void) {
     glUseProgram(0);
+    gs.prog = 0;
     for (unsigned i = 0; i < PROG_CAP; i++)
         if (programs[i].prog) glDeleteProgram(programs[i].prog);
     memset(programs, 0, sizeof programs);
@@ -295,6 +374,7 @@ typedef struct TexEntry {
     uint32_t tex_gen;
     uint32_t tlut_gen; /* con paleta: generación de TLUT con la que se comprobó */
     uint32_t ram_len;
+    uint32_t pkey; /* parámetros de muestreo ya puestos en esta textura GL (+1); 0: ninguno */
 } TexEntry;
 #define TEX_CAP 2048
 static TexEntry textures[TEX_CAP];
@@ -302,7 +382,7 @@ static uint8_t* decode_buf;
 static size_t decode_cap;
 
 static void tex_free(TexEntry* e) {
-    if (e->tex) glDeleteTextures(1, &e->tex);
+    if (e->tex) { gs_forget_tex(e->tex); glDeleteTextures(1, &e->tex); }
     pn_gpu_stats.texture_bytes -= e->bytes;
     if (e->from_efb) pn_gpu_stats.efb_copy_bytes -= e->bytes;
     memset(e, 0, sizeof *e);
@@ -481,7 +561,7 @@ static GLuint bind_texture(unsigned map) {
     int paletted = fmt == GX_TF_C4 || fmt == GX_TF_C8 || fmt == GX_TF_C14X2;
     uint32_t tlut_key = paletted ? (tlut_off | (tlut_fmt << 20)) : 0;
 
-    glActiveTexture(GL_TEXTURE0 + map);
+    gs_active(map);
     if (e->tex && e->addr == addr && e->from_efb && efb_copy_still_valid(e)) {
         /* copia del EFB: ya vive en la GPU */
         e->used_frame = gx.frame;
@@ -489,7 +569,7 @@ static GLuint bind_texture(unsigned map) {
             ftrace_last_use = addr;
             ftrace_add(" [%u dib] usa %08X", pn_gpu_stats.draws - ftrace_draws0, addr);
         }
-        glBindTexture(GL_TEXTURE_2D, e->tex);
+        gs_bind_tex(map, e->tex);
     } else {
         size_t gsize = gx_tex_guest_size(fmt, w, h);
         const uint8_t* src = gx_guest_range(addr, (uint32_t)gsize);
@@ -512,8 +592,8 @@ static GLuint bind_texture(unsigned map) {
             size_t out = (size_t)w * h * gx_tex_out_bpp(of);
             if (out > decode_cap) { decode_cap = out; decode_buf = realloc(decode_buf, decode_cap); }
             gx_tex_decode(src, fmt, w, h, gx.tmem + tlut_off, tlut_fmt, decode_buf);
-            if (!e->tex) glGenTextures(1, &e->tex);
-            glBindTexture(GL_TEXTURE_2D, e->tex);
+            if (!e->tex) { glGenTextures(1, &e->tex); e->pkey = 0; }
+            gs_bind_tex(map, e->tex);
             glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
             if (of == PN_TEX_RGB565)
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB565, (GLsizei)w, (GLsizei)h, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, decode_buf);
@@ -532,7 +612,7 @@ static GLuint bind_texture(unsigned map) {
             e->used_frame = gx.frame;
             tex_evict_if_needed();
         } else {
-            glBindTexture(GL_TEXTURE_2D, e->tex);
+            gs_bind_tex(map, e->tex);
             if (fmt == GX_TF_I8 && w * h >= 128u * 128u) note_i8(addr, w, h, 0);
         }
         e->hash = hash;
@@ -543,10 +623,14 @@ static GLuint bind_texture(unsigned map) {
     }
     /* muestreo: sin mipmaps por ahora (fase 2); filtro según MODE0 */
     unsigned mag = GX_BITS(mode0, 4, 1), min = GX_BITS(mode0, 5, 3);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (GLint)gl_wrap(GX_BITS(mode0, 0, 2)));
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)gl_wrap(GX_BITS(mode0, 2, 2)));
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag ? GL_LINEAR : GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, (min & 1) || min == 4 ? GL_LINEAR : GL_NEAREST);
+    uint32_t pkey = (GX_BITS(mode0, 0, 4) | (mag << 4) | (min << 5)) + 1u;
+    if (e->pkey != pkey) { /* los parámetros viven en la textura GL: solo si cambian */
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (GLint)gl_wrap(GX_BITS(mode0, 0, 2)));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)gl_wrap(GX_BITS(mode0, 2, 2)));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag ? GL_LINEAR : GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, (min & 1) || min == 4 ? GL_LINEAR : GL_NEAREST);
+        e->pkey = pkey;
+    }
     return e->tex;
 }
 
@@ -558,6 +642,31 @@ static void rgba_u32(uint32_t c, float* out) {
     out[0] = (float)(c >> 24) / 255.f; out[1] = (float)((c >> 16) & 255) / 255.f;
     out[2] = (float)((c >> 8) & 255) / 255.f; out[3] = (float)(c & 255) / 255.f;
 }
+
+/* Sube un bloque de uniformes si cambió (0.2.43). Con el búfer persistente
+ * se escribe en el anillo y se apunta con glBindBufferRange; sin él, como
+ * antes (glBufferData huérfano). Lo que no cambió no se sube. */
+static void upload_ubo(GLuint fallback_buf, GLuint binding, const void* data, size_t size, void* last, int* have_last) {
+    if (*have_last && memcmp(last, data, size) == 0) { n_ubo_same++; return; }
+    memcpy(last, data, size);
+    *have_last = 1;
+    n_ubo_up++;
+    if (persistent && ubo_ring) {
+        size_t off;
+        void* d = pring_alloc(&pr_u, size, (size_t)ubo_align, &off);
+        if (d) {
+            memcpy(d, data, size);
+            glBindBufferRange(GL_UNIFORM_BUFFER, binding, ubo_ring, (GLintptr)off, (GLsizeiptr)size);
+            return;
+        }
+    }
+    glBindBuffer(GL_UNIFORM_BUFFER, fallback_buf);
+    glBufferData(GL_UNIFORM_BUFFER, (GLsizeiptr)size, data, GL_STREAM_DRAW); /* huérfano: sin esperar a la GPU */
+    glBindBufferBase(GL_UNIFORM_BUFFER, binding, fallback_buf);
+}
+static PnVsUniforms vsu_last;
+static PnPsUniforms psu_last;
+static int vsu_have, psu_have;
 
 static void update_vs_uniforms(void) {
     memcpy(vsu.posmtx, gx.xf_mem, sizeof vsu.posmtx);
@@ -605,8 +714,7 @@ static void update_vs_uniforms(void) {
     unsigned def[12] = {GX_BITS(a, 0, 6), GX_BITS(a, 6, 6), GX_BITS(a, 12, 6), GX_BITS(a, 18, 6), GX_BITS(a, 24, 6),
                         GX_BITS(b, 0, 6), GX_BITS(b, 6, 6), GX_BITS(b, 12, 6), GX_BITS(b, 18, 6), 0, 0, 0};
     memcpy(vsu.defmtx, def, sizeof def);
-    glBindBuffer(GL_UNIFORM_BUFFER, ubo_vs);
-    glBufferData(GL_UNIFORM_BUFFER, sizeof vsu, &vsu, GL_STREAM_DRAW); /* huérfano: sin esperar a la GPU */
+    upload_ubo(ubo_vs, PN_UBO_VS_BINDING, &vsu, sizeof vsu, &vsu_last, &vsu_have);
 }
 
 static float fog_float(uint32_t v) { return f32_of(v << 12); }
@@ -636,8 +744,7 @@ static void update_ps_uniforms(void) {
     int blend_reads_src_alpha = GX_BITS(cm, 0, 1) && !GX_BITS(cm, 11, 1) && (sf == 4 || sf == 5 || df == 4 || df == 5);
     psu.dst_alpha[0] = blend_reads_src_alpha ? 0.f : (float)GX_BITS(gx.bp[0x42], 8, 1);
     psu.dst_alpha[1] = (float)GX_BITS(gx.bp[0x42], 0, 8) / 255.f;
-    glBindBuffer(GL_UNIFORM_BUFFER, ubo_ps);
-    glBufferData(GL_UNIFORM_BUFFER, sizeof psu, &psu, GL_STREAM_DRAW);
+    upload_ubo(ubo_ps, PN_UBO_PS_BINDING, &psu, sizeof psu, &psu_last, &psu_have);
 }
 
 static void on_bp(uint32_t reg, uint32_t old) {
@@ -679,42 +786,42 @@ static void apply_pe_state(void) {
     int dst_alpha = GX_BITS(gx.bp[0x43], 0, 3) == 1; /* RGBA6_Z24 */
     if (GX_BITS(z, 0, 1)) {
         static const GLenum f[8] = {GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL, GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
-        glEnable(GL_DEPTH_TEST);
-        glDepthFunc(f[GX_BITS(z, 1, 3)]);
+        gs_cap(GL_DEPTH_TEST, &gs.depth_test, 1);
+        gs_depth_func(f[GX_BITS(z, 1, 3)]);
     } else {
-        glDisable(GL_DEPTH_TEST);
+        gs_cap(GL_DEPTH_TEST, &gs.depth_test, 0);
     }
-    glDepthMask(GX_BITS(z, 4, 1) ? GL_TRUE : GL_FALSE);
+    gs_depth_mask(GX_BITS(z, 4, 1) ? GL_TRUE : GL_FALSE);
     GLboolean cu = GX_BITS(cm, 3, 1) ? GL_TRUE : GL_FALSE, au = (GX_BITS(cm, 4, 1) && dst_alpha) ? GL_TRUE : GL_FALSE;
-    glColorMask(cu, cu, cu, au);
+    gs_color_mask(cu, cu, cu, au);
     if (GX_BITS(cm, 11, 1)) { /* resta: dst - src */
-        glEnable(GL_BLEND);
-        glBlendEquation(GL_FUNC_REVERSE_SUBTRACT);
-        glBlendFunc(GL_ONE, GL_ONE);
+        gs_cap(GL_BLEND, &gs.blend, 1);
+        gs_blend_eq(GL_FUNC_REVERSE_SUBTRACT);
+        gs_blend_func(GL_ONE, GL_ONE);
     } else if (GX_BITS(cm, 0, 1)) {
-        glEnable(GL_BLEND);
-        glBlendEquation(GL_FUNC_ADD);
-        glBlendFunc(blend_factor(GX_BITS(cm, 8, 3), 1, dst_alpha), blend_factor(GX_BITS(cm, 5, 3), 0, dst_alpha));
+        gs_cap(GL_BLEND, &gs.blend, 1);
+        gs_blend_eq(GL_FUNC_ADD);
+        gs_blend_func(blend_factor(GX_BITS(cm, 8, 3), 1, dst_alpha), blend_factor(GX_BITS(cm, 5, 3), 0, dst_alpha));
     } else if (GX_BITS(cm, 1, 1)) {
         /* GLES no tiene logic op: solo CLEAR/COPY/SET, lo demás se dibuja normal */
         unsigned op = GX_BITS(cm, 12, 4);
-        glEnable(GL_BLEND);
-        glBlendEquation(GL_FUNC_ADD);
-        if (op == 0) glBlendFunc(GL_ZERO, GL_ZERO);
-        else if (op == 15) { glBlendColor(1, 1, 1, 1); glBlendFunc(GL_CONSTANT_COLOR, GL_ZERO); }
-        else glBlendFunc(GL_ONE, GL_ZERO);
+        gs_cap(GL_BLEND, &gs.blend, 1);
+        gs_blend_eq(GL_FUNC_ADD);
+        if (op == 0) gs_blend_func(GL_ZERO, GL_ZERO);
+        else if (op == 15) { glBlendColor(1, 1, 1, 1); gs_blend_func(GL_CONSTANT_COLOR, GL_ZERO); }
+        else gs_blend_func(GL_ONE, GL_ZERO);
     } else {
-        glDisable(GL_BLEND);
+        gs_cap(GL_BLEND, &gs.blend, 0);
     }
     /* recorte de caras: el frente de GX es horario en pantalla (y hacia abajo) */
     unsigned cull = GX_BITS(gx.bp[0x00], 14, 2);
     float sx = xff(0x101A), sy = xff(0x101B);
     int odd = (sx < 0) ^ (sy > 0);
-    glFrontFace(odd ? GL_CW : GL_CCW);
-    if (cull == 0) glDisable(GL_CULL_FACE);
+    gs_front_face(odd ? GL_CW : GL_CCW);
+    if (cull == 0) gs_cap(GL_CULL_FACE, &gs.cull, 0);
     else {
-        glEnable(GL_CULL_FACE);
-        glCullFace(cull == 1 ? GL_FRONT : cull == 2 ? GL_BACK : GL_FRONT_AND_BACK);
+        gs_cap(GL_CULL_FACE, &gs.cull, 1);
+        gs_cull_face(cull == 1 ? GL_FRONT : cull == 2 ? GL_BACK : GL_FRONT_AND_BACK);
     }
 }
 
@@ -722,15 +829,15 @@ static void apply_viewport_scissor(void) {
     float s = cfg.efb_scale;
     float sx = xff(0x101A), sy = xff(0x101B), ox = xff(0x101D), oy = xff(0x101E);
     float ax = sx < 0 ? -sx : sx, ay = sy < 0 ? -sy : sy;
-    glViewport((GLint)((ox - 342.f - ax) * s), (GLint)((oy - 342.f - ay) * s), (GLsizei)(2.f * ax * s), (GLsizei)(2.f * ay * s));
+    gs_viewport((GLint)((ox - 342.f - ax) * s), (GLint)((oy - 342.f - ay) * s), (GLsizei)(2.f * ax * s), (GLsizei)(2.f * ay * s));
     uint32_t tl = gx.bp[0x20], br = gx.bp[0x21], off = gx.bp[0x59];
     int offx = (int)GX_BITS(off, 0, 10) * 2 - 342, offy = (int)GX_BITS(off, 10, 10) * 2 - 342;
     int x0 = (int)GX_BITS(tl, 12, 11) - 342 - offx, y0 = (int)GX_BITS(tl, 0, 11) - 342 - offy;
     int x1 = (int)GX_BITS(br, 12, 11) - 342 - offx + 1, y1 = (int)GX_BITS(br, 0, 11) - 342 - offy + 1;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
-    glEnable(GL_SCISSOR_TEST);
-    glScissor((GLint)(x0 * s), (GLint)(y0 * s), (GLsizei)((x1 > x0 ? x1 - x0 : 0) * s), (GLsizei)((y1 > y0 ? y1 - y0 : 0) * s));
+    gs_cap(GL_SCISSOR_TEST, &gs.scissor_test, 1);
+    gs_scissor((GLint)(x0 * s), (GLint)(y0 * s), (GLsizei)((x1 > x0 ? x1 - x0 : 0) * s), (GLsizei)((y1 > y0 ? y1 - y0 : 0) * s));
 }
 
 /* ---- tiempos del hilo de la GPU (0.2.41): dónde se va el tiempo ----------------------- */
@@ -743,6 +850,11 @@ static inline uint64_t gx_now(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 uint64_t gx_debug_ring_waits(void) { uint64_t w = pring_waits; pring_waits = 0; return w; }
+void gx_debug_times2(uint64_t* draw, uint64_t* ubo, unsigned* ubo_up, unsigned* ubo_same) {
+    *draw = t_draw_ns; *ubo = t_ubo_ns; *ubo_up = n_ubo_up; *ubo_same = n_ubo_same;
+    t_draw_ns = t_ubo_ns = 0;
+    n_ubo_up = n_ubo_same = 0;
+}
 void gx_debug_times(uint64_t* flush, uint64_t* bind, uint64_t* copy, uint64_t* present, unsigned* binds) {
     *flush = t_flush_ns; *bind = t_bind_ns; *copy = t_copy_ns; *present = t_present_ns; *binds = n_bind;
     t_flush_ns = t_bind_ns = t_copy_ns = t_present_ns = 0;
@@ -768,9 +880,29 @@ static struct {
 } batch;
 
 static void bind_attributes(const GxHostFormat* f, size_t base) {
+    /* con vértice base los punteros no cambian de lote a lote: solo con el formato */
+    if (gs.have_attr && gs.attr_key == f->key && gs.attr_stride == f->stride && gs.attr_base == base &&
+        memcmp(gs.attr_offset, f->offset, PN_VA_COUNT) == 0 && memcmp(gs.attr_comp, f->components, PN_VA_COUNT) == 0)
+        return;
+    uint32_t want = 0;
+    for (unsigned a = 0; a < PN_VA_COUNT; a++)
+        if (f->offset[a] != 0xFF) want |= 1u << a;
     for (unsigned a = 0; a < PN_VA_COUNT; a++) {
-        if (f->offset[a] == 0xFF) { glDisableVertexAttribArray(a); continue; }
-        glEnableVertexAttribArray(a);
+        uint32_t bit = 1u << a;
+        if (!gs.have_attr || ((want ^ gs.attr_enabled) & bit)) {
+            if (want & bit) glEnableVertexAttribArray(a); else glDisableVertexAttribArray(a);
+        }
+    }
+    gs.attr_enabled = want;
+    gs.have_attr = 1;
+    gs.attr_key = f->key;
+    gs.attr_stride = f->stride;
+    gs.attr_base = base;
+    memcpy(gs.attr_offset, f->offset, PN_VA_COUNT);
+    memcpy(gs.attr_comp, f->components, PN_VA_COUNT);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    for (unsigned a = 0; a < PN_VA_COUNT; a++) {
+        if (f->offset[a] == 0xFF) continue;
         const void* off = (const void*)(base + f->offset[a]);
         if (a == PN_VA_MTX || a == PN_VA_MTX2) glVertexAttribIPointer(a, 4, GL_UNSIGNED_BYTE, f->stride, off);
         else if (a == PN_VA_CLR0 || a == PN_VA_CLR1) glVertexAttribPointer(a, 4, GL_UNSIGNED_BYTE, GL_TRUE, f->stride, off);
@@ -788,15 +920,24 @@ static void flush_batch(void) {
 static void flush_batch_inner(void) {
     if (persistent && batch.active && batch.indices && batch.vbytes) {
         size_t ib = (size_t)batch.indices * 2, voff, ioff;
-        uint8_t* v = pring_alloc(&pr_v, batch.vbytes, &voff);
-        uint8_t* i = v ? pring_alloc(&pr_i, ib, &ioff) : NULL;
+        const size_t stride = batch.fmt.stride ? batch.fmt.stride : 4u;
+        uint8_t* v = pring_alloc(&pr_v, batch.vbytes, draw_base_vertex ? stride : 4u, &voff);
+        uint8_t* i = v ? pring_alloc(&pr_i, ib, 4u, &ioff) : NULL;
         if (v && i) {
             memcpy(v, stage_v, batch.vbytes);
             memcpy(i, stage_i, ib);
-            glBindBuffer(GL_ARRAY_BUFFER, vbo);
-            bind_attributes(&batch.fmt, voff);
             GLenum mode = batch.cls == CLASS_TRIS ? GL_TRIANGLES : batch.cls == CLASS_LINES ? GL_LINES : GL_POINTS;
-            glDrawElements(mode, (GLsizei)batch.indices, GL_UNSIGNED_SHORT, (const void*)ioff);
+            if (draw_base_vertex) {
+                bind_attributes(&batch.fmt, 0);
+                uint64_t td = gx_now();
+                draw_base_vertex(mode, (GLsizei)batch.indices, GL_UNSIGNED_SHORT, (const void*)ioff, (GLint)(voff / stride));
+                t_draw_ns += gx_now() - td;
+            } else {
+                bind_attributes(&batch.fmt, voff);
+                uint64_t td = gx_now();
+                glDrawElements(mode, (GLsizei)batch.indices, GL_UNSIGNED_SHORT, (const void*)ioff);
+                t_draw_ns += gx_now() - td;
+            }
             pn_gpu_stats.batches++;
         }
         batch.active = 0;
@@ -819,7 +960,9 @@ static void flush_batch_inner(void) {
                 glBindBuffer(GL_ARRAY_BUFFER, vbo);
                 bind_attributes(&batch.fmt, vbase);
                 GLenum mode = batch.cls == CLASS_TRIS ? GL_TRIANGLES : batch.cls == CLASS_LINES ? GL_LINES : GL_POINTS;
+                uint64_t td = gx_now();
                 glDrawElements(mode, (GLsizei)batch.indices, GL_UNSIGNED_SHORT, (const void*)ibo_pos);
+                t_draw_ns += gx_now() - td;
                 ibo_pos += ib;
                 pn_gpu_stats.batches++;
             }
@@ -870,10 +1013,15 @@ static void write_indices(uint16_t* o, unsigned prim, unsigned n, unsigned b) {
 
 static int bind_state_for_draw(const GxDraw* d) {
     if (gx.dirty & (GX_DIRTY_MATRICES | GX_DIRTY_LIGHTS | GX_DIRTY_VIEWPORT | GX_DIRTY_TEXGEN)) vsu_dirty = 1;
-    if (vsu_dirty) { update_vs_uniforms(); vsu_dirty = 0; }
-    if (psu_dirty) { update_ps_uniforms(); psu_dirty = 0; }
-    if (gx.dirty & (GX_DIRTY_PE | GX_DIRTY_VIEWPORT)) apply_pe_state();
-    if (gx.dirty & (GX_DIRTY_VIEWPORT | GX_DIRTY_SCISSOR)) apply_viewport_scissor();
+    if (vsu_dirty || psu_dirty) {
+        uint64_t tu = gx_now();
+        if (vsu_dirty) { update_vs_uniforms(); vsu_dirty = 0; }
+        if (psu_dirty) { update_ps_uniforms(); psu_dirty = 0; }
+        t_ubo_ns += gx_now() - tu;
+    }
+    if (gl_lost || (gx.dirty & (GX_DIRTY_PE | GX_DIRTY_VIEWPORT))) apply_pe_state();
+    if (gl_lost || (gx.dirty & (GX_DIRTY_VIEWPORT | GX_DIRTY_SCISSOR))) apply_viewport_scissor();
+    gl_lost = 0;
     PnShaderKey key;
     pn_shader_key_from_state(&gx, d->fmt, &key);
     Program* p = get_program(&key);
@@ -882,7 +1030,7 @@ static int bind_state_for_draw(const GxDraw* d) {
         pn_gpu_stats.draws_without_program++;
         return 0;
     }
-    glUseProgram(p->prog);
+    gs_program(p->prog);
     /* texturas de las etapas que las usan */
     unsigned stages = GX_BITS(gx.bp[0], 10, 4) + 1;
     unsigned used = 0;
@@ -1013,6 +1161,8 @@ static void gles_efb_copy(void) {
     uint64_t t0 = gx_now();
     int xfb = GX_BITS(gx.bp[0x52], 14, 1);
     gles_efb_copy_inner();
+    gs_reset(); /* la copia (y el presentar) tocan GL directamente */
+    gl_lost = 1;
     uint64_t dt = gx_now() - t0;
     if (xfb) t_present_ns += dt; else t_copy_ns += dt;
 }
@@ -1163,6 +1313,20 @@ int gx_gles_init(const PnGlesConfig* c) {
                 pr_v.ptr = pv; pr_v.size = PRING_V;
                 pr_i.ptr = pi; pr_i.size = PRING_I;
                 persistent = 1;
+                /* uniformes en otro anillo persistente */
+                GLuint nu;
+                glGenBuffers(1, &nu);
+                glBindBuffer(GL_UNIFORM_BUFFER, nu);
+                bs(GL_UNIFORM_BUFFER, PRING_U, NULL, fl);
+                void* pu = glMapBufferRange(GL_UNIFORM_BUFFER, 0, PRING_U, fl);
+                if (pu && glGetError() == GL_NO_ERROR) {
+                    ubo_ring = nu;
+                    pr_u.ptr = pu; pr_u.size = PRING_U;
+                    glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &ubo_align);
+                    if (ubo_align < 4) ubo_align = 4;
+                } else {
+                    glDeleteBuffers(1, &nu);
+                }
             } else {
                 glDeleteBuffers(1, &nv);
                 glDeleteBuffers(1, &ni);
@@ -1170,7 +1334,20 @@ int gx_gles_init(const PnGlesConfig* c) {
                 glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
             }
         }
-        fprintf(stderr, "gx_gles: búferes de vértices %s\n", persistent ? "persistentes (GL_EXT_buffer_storage)" : "con mapeo por lote");
+        /* dibujar con vértice base: los punteros de atributos solo cambian con el formato */
+        if (cfg.get_proc) {
+            const char* ver = (const char*)glGetString(GL_VERSION);
+            int es32 = ver && (strstr(ver, "OpenGL ES 3.2") != NULL);
+            if (es32) draw_base_vertex = (DrawBaseVertexFn)cfg.get_proc("glDrawElementsBaseVertex");
+            if (!draw_base_vertex && ext && strstr(ext, "GL_EXT_draw_elements_base_vertex"))
+                draw_base_vertex = (DrawBaseVertexFn)cfg.get_proc("glDrawElementsBaseVertexEXT");
+            if (!draw_base_vertex && ext && strstr(ext, "GL_OES_draw_elements_base_vertex"))
+                draw_base_vertex = (DrawBaseVertexFn)cfg.get_proc("glDrawElementsBaseVertexOES");
+        }
+        if (!persistent) draw_base_vertex = NULL; /* solo se usa con el anillo persistente */
+        fprintf(stderr, "gx_gles: búferes de vértices %s, uniformes %s (alineación %d), vértice base %s\n",
+                persistent ? "persistentes (GL_EXT_buffer_storage)" : "con mapeo por lote",
+                ubo_ring ? "en anillo persistente" : "con glBufferData", (int)ubo_align, draw_base_vertex ? "sí" : "no");
     }
     glGenBuffers(1, &ubo_vs);
     glGenBuffers(1, &ubo_ps);
@@ -1186,6 +1363,9 @@ int gx_gles_init(const PnGlesConfig* c) {
         snprintf(path, sizeof path, "%s/precache.keys", cfg.shader_cache_dir);
         precache_list = fopen(path, "ab");
     }
+    gs_reset();
+    gl_lost = 1;
+    vsu_have = psu_have = 0;
     return 0;
 }
 

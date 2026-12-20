@@ -32,6 +32,8 @@ void gx_debug_textures(char* out, size_t cap);
 void gx_debug_times(uint64_t* flush, uint64_t* bind, uint64_t* copy, uint64_t* present, unsigned* binds);
 /* veces que el búfer persistente tuvo que esperar a la GPU desde la última llamada */
 uint64_t gx_debug_ring_waits(void);
+/* 0.2.43: tiempo solo en glDraw*, tiempo en uniformes y cuántos se subieron o eran iguales */
+void gx_debug_times2(uint64_t* draw, uint64_t* ubo, unsigned* ubo_up, unsigned* ubo_same);
 /* Compila los programas de la lista de precarga (pantalla de carga). */
 int gx_gles_precache(void (*progress)(int done, int total));
 

@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 GxState gx;
 static GxBackend backend;
@@ -46,8 +47,10 @@ void gx_init(const GxBackend* b) {
 /* ---- registros --------------------------------------------------------- */
 void gx_load_cp(uint8_t reg, uint32_t v) {
     switch (reg & 0xF0) {
-    case 0x30: gx.cp_matindex_a = v; gx.dirty |= GX_DIRTY_MATRICES; return;
-    case 0x40: gx.cp_matindex_b = v; gx.dirty |= GX_DIRTY_MATRICES; return;
+    /* 0.2.43: solo se marca sucio si el valor cambia; reenviar lo mismo (muy
+     * común) ya no corta el lote de dibujos ni vuelve a subir los uniformes */
+    case 0x30: if (gx.cp_matindex_a != v) { gx.cp_matindex_a = v; gx.dirty |= GX_DIRTY_MATRICES; } return;
+    case 0x40: if (gx.cp_matindex_b != v) { gx.cp_matindex_b = v; gx.dirty |= GX_DIRTY_MATRICES; } return;
     case 0x50: gx.cp_vcd_lo = v; gx.dirty |= GX_DIRTY_VTXFMT; return;
     case 0x60: gx.cp_vcd_hi = v; gx.dirty |= GX_DIRTY_VTXFMT; return;
     case 0x70: gx.cp_vat_a[reg & 7] = v; gx.dirty |= GX_DIRTY_VTXFMT; return;
@@ -63,9 +66,13 @@ void gx_load_xf(uint16_t addr, const uint32_t* values, unsigned count) {
     for (unsigned i = 0; i < count; i++, addr++) {
         uint32_t v = values[i];
         if (addr < 0x800) {
+            uint32_t was;
+            memcpy(&was, &gx.xf_mem[addr], 4);
+            if (was == v) continue;
             memcpy(&gx.xf_mem[addr], &v, 4);
             gx.dirty |= addr < 0x600 ? GX_DIRTY_MATRICES : GX_DIRTY_LIGHTS;
         } else if (addr >= 0x1000 && addr < 0x1100) {
+            if (gx.xf_regs[addr - 0x1000] == v) continue;
             gx.xf_regs[addr - 0x1000] = v;
             unsigned r = addr - 0x1000;
             if (r >= 0x1A && r <= 0x1F) gx.dirty |= GX_DIRTY_VIEWPORT;
@@ -98,10 +105,11 @@ void gx_load_bp(uint32_t value) {
     gx.bp[reg] = (old & ~gx.bp_mask) | (data & gx.bp_mask);
     gx.bp_mask = 0xFFFFFFu;
 
+    const int same = gx.bp[reg] == old;
     switch (reg) {
-    case 0x00: gx.dirty |= GX_DIRTY_TEV | GX_DIRTY_PE | GX_DIRTY_TEXGEN; break;
-    case 0x20: case 0x21: case 0x59: gx.dirty |= GX_DIRTY_SCISSOR; break;
-    case 0x40: case 0x41: case 0x42: case 0x43: gx.dirty |= GX_DIRTY_PE; break;
+    case 0x00: if (!same) gx.dirty |= GX_DIRTY_TEV | GX_DIRTY_PE | GX_DIRTY_TEXGEN; break;
+    case 0x20: case 0x21: case 0x59: if (!same) gx.dirty |= GX_DIRTY_SCISSOR; break;
+    case 0x40: case 0x41: case 0x42: case 0x43: if (!same) gx.dirty |= GX_DIRTY_PE; break;
     case 0x45: gx.draw_done = 1; gx_draw_done_seen++; backend.sync_point(); break;
     case 0x47: /* PE_TOKEN: solo el valor */
     case 0x48: /* PE_TOKEN_INT: valor + interrupción si está habilitada */
@@ -117,6 +125,7 @@ void gx_load_bp(uint32_t value) {
         gx.dirty |= GX_DIRTY_TEXTURES;
         break;
     default:
+        if (same) break;
         if ((reg >= 0x28 && reg <= 0x2F) || (reg >= 0xC0 && reg <= 0xFD) || (reg >= 0x10 && reg <= 0x1F))
             gx.dirty |= GX_DIRTY_TEV;
         else if (reg >= 0x80 && reg <= 0xBB)
@@ -140,6 +149,8 @@ static void load_indexed(unsigned which, uint32_t v) {
 }
 
 /* ---- dibujo ------------------------------------------------------------- */
+uint64_t gx_vtx_sampled_ns, gx_vtx_sampled_calls;
+static unsigned vtx_tick;
 static void draw(uint8_t cmd, unsigned count, const uint8_t* src, size_t bytes) {
     unsigned vat = cmd & 7u;
     const GxHostFormat* fmt = gx_host_format(vat);
@@ -149,7 +160,17 @@ static void draw(uint8_t cmd, unsigned count, const uint8_t* src, size_t bytes) 
         vbuf = realloc(vbuf, vbuf_cap);
         if (!vbuf) { vbuf_cap = 0; return; }
     }
-    size_t used = gx_decode_vertices(vat, src, count, vbuf);
+    size_t used;
+    if (__builtin_expect((++vtx_tick & 15u) == 0, 0)) { /* 1 de cada 16: cuánto cuesta leer vértices */
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        used = gx_decode_vertices(vat, src, count, vbuf);
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        gx_vtx_sampled_ns += (uint64_t)(b.tv_sec - a.tv_sec) * 1000000000ull + (uint64_t)b.tv_nsec - (uint64_t)a.tv_nsec;
+        gx_vtx_sampled_calls++;
+    } else {
+        used = gx_decode_vertices(vat, src, count, vbuf);
+    }
     (void)bytes;
     (void)used;
     GxDraw d = {.primitive = cmd & 0xF8u, .vat = (uint8_t)vat, .count = (uint16_t)count, .fmt = fmt, .vertices = vbuf};

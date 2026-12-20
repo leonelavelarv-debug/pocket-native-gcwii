@@ -235,6 +235,41 @@ static void ext_write(CPUState* cpu, u32 ea, u64 value, u8 size) {
 PnCacheOpStats pn_cacheop_stats;
 __attribute__((weak)) void pn_lookup_invalidate(uint32_t ea, uint32_t len) { (void)ea; (void)len; }
 
+/* Bucles de caché del SDK (0.2.43). DCFlushRange, DCInvalidateRange,
+ * DCStoreRange e ICInvalidateRange son
+ *     dcbX 0,rB ; addi rB,rB,32 ; bdnz -8
+ * y cada dcbX sale de la función recompilada y vuelve al despachador: en el
+ * registro de 0.2.42 eran ~47 millones de salidas (casi 1 de cada 4
+ * despachos), y en el vídeo THP aún más. Si el bucle tiene esa forma, se hace
+ * de una vez: rB avanza a la última vuelta, CTR queda en 1 y la última vuelta
+ * (addi + bdnz) la ejecuta el código recompilado como siempre: mismo
+ * resultado que el bucle entero. */
+PnCacheLoopStats pn_cacheloop_stats;
+static u32 be32_at(u32 ea) {
+    const uint8_t* p = pn_host(ea);
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+}
+static void cache_loop_skip(CPUState* c, u32 raw, u32 cia, int is_icbi) {
+    if (PN_IS_MMIO(cia) || c->ctr < 2u) return;
+    u32 ra = (raw >> 16) & 31u, rb = (raw >> 11) & 31u;
+    u32 add = be32_at(cia + 4u), br = be32_at(cia + 8u);
+    if (br != 0x4200FFF8u) return; /* bdnz a la instrucción de caché */
+    if ((add >> 26) != 14u || (add & 0xFFFFu) != 32u) return; /* addi rX,rX,32 */
+    u32 rd = (add >> 21) & 31u, rs = (add >> 16) & 31u;
+    if (rd != rs || rd == 0u) return;
+    if (!(rd == rb && ra != rb) && !(rd == ra && ra != 0u && ra != rb)) return;
+    u32 n = c->ctr - 1u;
+    if (is_icbi) {
+        u32 ea = (ra ? c->gpr[ra] : 0u) + c->gpr[rb];
+        pn_lookup_invalidate(ea & ~31u, (n + 1u) * 32u);
+    }
+    c->gpr[rd] += 32u * n;
+    c->ctr = 1u;
+    c->downcount -= (s64)(3u * n);
+    pn_cacheloop_stats.loops++;
+    pn_cacheloop_stats.lines += n;
+}
+
 static void instruction_fallback(CPUState* c, u32 raw, u32 cia) {
     u32 op = raw >> 26, xo = (raw >> 1) & 0x3FFu, ra = (raw >> 16) & 31u, rb = (raw >> 11) & 31u;
     u32 ea = (ra ? c->gpr[ra] : 0u) + c->gpr[rb];
@@ -269,10 +304,10 @@ static void instruction_fallback(CPUState* c, u32 raw, u32 cia) {
             if (!c->exception) c->pc = cia + 4u;
             return;
         }
-        case 54:  pn_cacheop_stats.dcbst++; __atomic_thread_fence(__ATOMIC_SEQ_CST); c->pc = cia + 4u; return;
-        case 86:  pn_cacheop_stats.dcbf++;  __atomic_thread_fence(__ATOMIC_SEQ_CST); c->pc = cia + 4u; return;
-        case 470: pn_cacheop_stats.dcbi++;  c->pc = cia + 4u; return;
-        case 982: pn_cacheop_stats.icbi++;  pn_lookup_invalidate(ea & ~31u, 32u); c->pc = cia + 4u; return;
+        case 54:  pn_cacheop_stats.dcbst++; __atomic_thread_fence(__ATOMIC_SEQ_CST); cache_loop_skip(c, raw, cia, 0); c->pc = cia + 4u; return;
+        case 86:  pn_cacheop_stats.dcbf++;  __atomic_thread_fence(__ATOMIC_SEQ_CST); cache_loop_skip(c, raw, cia, 0); c->pc = cia + 4u; return;
+        case 470: pn_cacheop_stats.dcbi++;  cache_loop_skip(c, raw, cia, 0); c->pc = cia + 4u; return;
+        case 982: pn_cacheop_stats.icbi++;  pn_lookup_invalidate(ea & ~31u, 32u); cache_loop_skip(c, raw, cia, 1); c->pc = cia + 4u; return;
         default: break;
         }
     }

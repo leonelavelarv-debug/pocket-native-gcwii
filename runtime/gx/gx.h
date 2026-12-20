@@ -121,6 +121,8 @@ const GxHostFormat* gx_host_format(unsigned vat);
 /* Convierte count vértices del stream big-endian a formato del anfitrión.
  * Devuelve bytes consumidos del stream. */
 size_t gx_decode_vertices(unsigned vat, const uint8_t* src, unsigned count, uint8_t* dst);
+/* 0.2.43: tiempo de leer vértices medido en 1 de cada 16 dibujos (y cuántos) */
+extern uint64_t gx_vtx_sampled_ns, gx_vtx_sampled_calls;
 
 /* Memoria del invitado para arrays indexados y listas (la da runtime/cpu). */
 const uint8_t* gx_guest_ptr(uint32_t address);

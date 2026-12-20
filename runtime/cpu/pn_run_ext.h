@@ -24,6 +24,9 @@ void pn_run_set_text_sections(const PnTextSection* s, unsigned n);
 
 /* Contadores de las instrucciones de caché que hace el runtime */
 typedef struct PnCacheOpStats { uint64_t dcbst, dcbf, dcbi, icbi, unknown; } PnCacheOpStats;
+/* bucles dcbX/addi/bdnz hechos de una vez (0.2.43) y líneas que se saltaron */
+typedef struct PnCacheLoopStats { uint64_t loops, lines; } PnCacheLoopStats;
+extern PnCacheLoopStats pn_cacheloop_stats;
 extern PnCacheOpStats pn_cacheop_stats;
 
 /* Bucles de espera: cuando el código se agota la rebanada dando vueltas
