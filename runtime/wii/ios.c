@@ -58,7 +58,17 @@ static void update_irq(void) {
     if (irq_flag & irq_mask & IRQ_IPC) hw_raise(PI_INT_WII_IPC);
     else hw_lower(PI_INT_WII_IPC);
 }
-static void ipc_interrupt(void) { irq_flag |= IRQ_IPC; update_irq(); }
+/* La interrupción de IPC es de nivel (como en Dolphin): mientras haya una
+ * respuesta (Y1) o un acuse (Y2) sin reconocer y su habilitación (IY1/IY2)
+ * esté puesta, la bandera vuelve a encenderse aunque el PPC la borre. Antes
+ * solo se encendía al entregar: si la siguiente respuesta llegaba entre el
+ * acuse de Y1 y el borrado de la bandera del manejador, quedaba esperando
+ * para siempre (dos peticiones asíncronas seguidas, como la copia de
+ * rels.arc a la NAND de Skyward Sword). */
+static void ipc_level(void) {
+    if (((ctrl & Y1) && (ctrl & IY1)) || ((ctrl & Y2) && (ctrl & IY2))) irq_flag |= IRQ_IPC;
+    update_irq();
+}
 int ios_irq_pending(void) { return (irq_flag & irq_mask & IRQ_IPC) != 0; }
 
 /* ---- descriptores -------------------------------------------------------------- */
@@ -885,6 +895,7 @@ static int handle_req(uint32_t a) {
 
 static void queue_reply(uint32_t a) {
     if (q_count < QCAP) replies[(q_head + q_count++) % QCAP] = a;
+    else fprintf(stderr, "ios: cola de respuestas llena, se pierde la de %08X\n", (unsigned)a);
 }
 
 /* hay respuestas o eventos por entregar: el reloj no debe saltar */
@@ -898,7 +909,7 @@ int ios_tick(void) {
         q_count--;
         ctrl |= Y1;
         reply_in_flight = 1;
-        if (ctrl & IY1) ipc_interrupt();
+        ipc_level();
     }
     return ios_irq_pending();
 }
@@ -934,13 +945,13 @@ void ios_hw_write(unsigned off, uint32_t value, unsigned size) {
         if (value & X1) {
             /* acuse inmediato; la respuesta llega en el siguiente tick */
             ctrl |= Y2;
-            if (ctrl & IY2) ipc_interrupt();
             if (handle(ppcmsg)) queue_reply(ppcmsg);
         }
+        ipc_level();
         break;
     }
-    case 0x30: irq_flag &= ~value; update_irq(); break;
-    case 0x34: irq_mask = value; update_irq(); break;
+    case 0x30: irq_flag &= ~value; ipc_level(); break;
+    case 0x34: irq_mask = value; ipc_level(); break;
     default: hw_regs[(off & 0x3FF) / 4] = value; break;
     }
 }

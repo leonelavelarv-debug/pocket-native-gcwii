@@ -21,6 +21,11 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.31: la copia de rels.arc a la NAND se paraba tras dos escrituras asíncronas de 256 KiB
+  (ambas correctas). La interrupción de IPC era de flanco: si la segunda respuesta llegaba entre el
+  acuse de Y1 y el borrado de la bandera en el manejador del SDK, nadie la atendía y el hilo de
+  dDyl dormía para siempre. Ahora es de nivel, como en Dolphin (Y1&IY1 o Y2&IY2 la mantienen);
+  prueba en test_ios con dos peticiones seguidas. Aviso si la cola de respuestas se llena
 - [x] 0.2.30: la asignación de botones es correcta (A impresa = SDL b = A de Wii). Tras la
   advertencia todos los hilos esperan y el disco no lee más; lo último fue abrir /tmp/rels.arc
   en la NAND y leer rels.arc del disco (dDyl copia los módulos a la NAND). Registro de cada

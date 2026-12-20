@@ -123,6 +123,36 @@ int main(void) {
     if (pn_mem_init(PN_CONSOLE_WII)) return 2;
     ios_init("/tmp/pn_nand", "SOUP01", 4);
 
+    /* Dos peticiones asíncronas seguidas: la segunda respuesta llega entre el
+     * acuse de Y1 y el borrado de la bandera del manejador. La interrupción es
+     * de nivel: tiene que seguir pendiente, o el juego espera para siempre. */
+    {
+        const uint32_t A = 0x10100100u, B = 0x10100200u;
+        put_str(0x10105400u, "/dev/fs");
+        uint32_t reqs[2] = {A, B};
+        ios_hw_write(0x34, 0x40000000u, 4);
+        for (int i = 0; i < 2; i++) {
+            memset(pn_host(reqs[i]), 0, 0x40);
+            W(reqs[i], 1); W(reqs[i] + 12, 0x10105400u); W(reqs[i] + 16, 0);
+            ios_hw_write(0x00, reqs[i], 4);
+            ios_hw_write(0x04, 0x31, 4);       /* X1 + IY1 + IY2 */
+            ios_hw_write(0x04, 0x32, 4);       /* reconocer Y2 */
+            ios_hw_write(0x30, 0x40000000u, 4);
+        }
+        ios_tick();
+        CHECK(ios_hw_read(0x08, 4) == A && ios_irq_pending());
+        ios_hw_write(0x04, 0x34 | 8, 4);       /* el manejador reconoce Y1 + X2 */
+        ios_tick();                            /* ...y aquí llega la de B */
+        ios_hw_write(0x30, 0x40000000u, 4);    /* el manejador borra la bandera */
+        CHECK(ios_hw_read(0x08, 4) == B);
+        CHECK(ios_irq_pending());              /* Y1 de B sigue sin atender */
+        CHECK(raised & PI_INT_WII_IPC);
+        ios_hw_write(0x04, 0x34 | 8, 4);
+        ios_hw_write(0x30, 0x40000000u, 4);
+        CHECK(!ios_irq_pending());
+        for (int i = 0; i < 2; i++) { W(REQ, 2); W(REQ + 8, R(reqs[i] + 4)); ipc(); }
+    }
+
     /* /dev/di: abrir y leer 16 bytes desde 0x1000 (desplazamiento en palabras) */
     put_str(0x10101000u, "/dev/di");
     memset(pn_host(REQ), 0, 0x40);
