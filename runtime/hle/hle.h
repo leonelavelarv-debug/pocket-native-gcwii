@@ -26,6 +26,22 @@ int hle_find_ex_array(uint32_t cb, uint32_t* base, uint32_t* stride);
 /* Lo llama el código generado (parche 0002 de DolRecomp). */
 int dolrecomp_host_hook(CPUState* ctx, u32 pc);
 
+/* ---- funciones del SDK hechas en nativo (hle_native.c, 0.2.44) ----------- */
+typedef struct PnHleNative {
+    const char* name;
+    int (*fn)(CPUState*); /* 0: no se pudo (rango raro): se ejecuta la del juego */
+    int check;            /* comprobación del código antes de instalar el gancho */
+} PnHleNative;
+extern const PnHleNative pn_hle_native_table[];
+extern const unsigned pn_hle_native_count;
+int pn_hle_native_check(int kind, uint32_t addr);
+typedef struct PnHleNativeStats {
+    uint64_t math_calls, mem_bytes, axfx_skipped, fallbacks;
+} PnHleNativeStats;
+extern PnHleNativeStats pn_hle_native_stats;
+/* veces que se llamó a cada gancho desde la última consulta (para el latido) */
+unsigned hle_hook_report(char* out, unsigned cap);
+
 /* ---- mando de Wii sintético ---------------------------------------------- */
 enum {
     WB_LEFT = 1 << 0, WB_RIGHT = 1 << 1, WB_DOWN = 1 << 2, WB_UP = 1 << 3, WB_PLUS = 1 << 4,

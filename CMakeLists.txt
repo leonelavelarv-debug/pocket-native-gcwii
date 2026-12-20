@@ -59,6 +59,7 @@ add_library(pn_core STATIC
   runtime/hw/disc.c
   runtime/hw/boot.c
   runtime/hle/hle.c
+  runtime/hle/hle_native.c
   runtime/hle/rel_find.c
   ${PN_DOLRECOMP_DIR}/src/cpu/cpu.c)
 target_compile_options(pn_core PRIVATE ${PN_RUNTIME_NOSPLIT})
@@ -201,6 +202,10 @@ if(PN_BUILD_TESTS)
   target_include_directories(test_hw_wii PRIVATE runtime)
   target_link_libraries(test_hw_wii PRIVATE pn_hw pn_core)
   add_test(NAME hw_wii COMMAND test_hw_wii)
+
+  add_executable(test_hle_native tests/test_hle_native.c)
+  target_link_libraries(test_hle_native PRIVATE pn_core)
+  add_test(NAME hle_native COMMAND test_hle_native)
 
   add_executable(test_wiimote tests/test_wiimote.c)
   target_link_libraries(test_wiimote PRIVATE pn_core)

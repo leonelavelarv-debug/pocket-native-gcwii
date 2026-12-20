@@ -574,9 +574,23 @@ static const struct { const char* name; Handler fn; } known[] = {
     {"KPADGetMplsStatus", hle_mpls_status},
     {"WPADControlMotor", hle_return0}, /* sin motor de vibración en la RG35XX H */
 };
-typedef struct { uint32_t pc; Handler fn; } Hook;
-static Hook hooks[64];
+typedef struct { uint32_t pc; Handler fn; const char* name; uint32_t calls; } Hook;
+#define HOOK_CAP 128
+static Hook hooks[HOOK_CAP];
 static unsigned nhooks;
+/* 0.2.44: con las funciones nativas hay decenas de ganchos y algunos se
+ * llaman cientos de miles de veces por segundo: tabla hash en vez de lista */
+#define HOOK_HASH 256
+static int16_t hook_hash[HOOK_HASH];
+static inline unsigned hook_slot(uint32_t pc) { return (pc >> 2) * 2654435761u >> 24; }
+static void hook_hash_build(void) {
+    for (unsigned i = 0; i < HOOK_HASH; i++) hook_hash[i] = -1;
+    for (unsigned i = 0; i < nhooks; i++) {
+        unsigned h = hook_slot(hooks[i].pc) & (HOOK_HASH - 1);
+        while (hook_hash[h] >= 0) h = (h + 1) & (HOOK_HASH - 1);
+        hook_hash[h] = (int16_t)i;
+    }
+}
 
 int hle_load_hooks(const char* path) {
     FILE* f = fopen(path, "r");
@@ -591,27 +605,68 @@ int hle_load_hooks(const char* path) {
     ex_diff_state = 0;
     free(ex_snap);
     ex_snap = NULL;
+    unsigned natives = 0, rejected = 0;
     while (fscanf(f, "%127s %lx", name, &addr) == 2) {
         for (unsigned k = 0; k < sizeof known / sizeof known[0]; k++)
-            if (!strcmp(known[k].name, name) && nhooks < 64) {
+            if (!strcmp(known[k].name, name) && nhooks < HOOK_CAP) {
                 hooks[nhooks].pc = (uint32_t)addr;
                 hooks[nhooks].fn = known[k].fn;
+                hooks[nhooks].name = known[k].name;
+                hooks[nhooks].calls = 0;
                 nhooks++;
                 if (!strcmp(name, "KPADGetMplsStatus")) mpls_get_status_addr = (uint32_t)addr;
             }
+        for (unsigned k = 0; k < pn_hle_native_count; k++)
+            if (!strcmp(pn_hle_native_table[k].name, name) && nhooks < HOOK_CAP) {
+                if (!pn_hle_native_check(pn_hle_native_table[k].check, (uint32_t)addr)) {
+                    fprintf(stderr, "hle: %s en %08lX no parece la función del SDK: se deja la del juego\n", name, addr);
+                    rejected++;
+                    break;
+                }
+                hooks[nhooks].pc = (uint32_t)addr;
+                hooks[nhooks].fn = pn_hle_native_table[k].fn;
+                hooks[nhooks].name = pn_hle_native_table[k].name;
+                hooks[nhooks].calls = 0;
+                nhooks++;
+                natives++;
+            }
     }
     fclose(f);
-    fprintf(stderr, "hle: %u ganchos\n", nhooks);
+    hook_hash_build();
+    fprintf(stderr, "hle: %u ganchos (%u funciones nativas%s)\n", nhooks, natives,
+            rejected ? ", algunas descartadas" : "");
     return (int)nhooks;
 }
 
 int dolrecomp_host_hook(CPUState* ctx, u32 pc) {
-    for (unsigned i = 0; i < nhooks; i++) {
+    if (!nhooks) return 0;
+    unsigned h = hook_slot(pc) & (HOOK_HASH - 1);
+    for (int i; (i = hook_hash[h]) >= 0; h = (h + 1) & (HOOK_HASH - 1)) {
         if (hooks[i].pc == pc) {
+            hooks[i].calls++;
             if (!hooks[i].fn(ctx)) return 0;
             ctx->pc = ctx->lr; /* como un blr */
             return 1;
         }
     }
     return 0;
+}
+
+/* Los ganchos más llamados desde la última consulta: "nombre N, ..." (los 6 primeros). */
+unsigned hle_hook_report(char* out, unsigned cap) {
+    unsigned used = 0, shown = 0;
+    if (cap) out[0] = 0;
+    for (;;) {
+        int best = -1;
+        for (unsigned i = 0; i < nhooks; i++)
+            if (hooks[i].calls && (best < 0 || hooks[i].calls > hooks[best].calls)) best = (int)i;
+        if (best < 0 || shown == 6) break;
+        int n = snprintf(out + used, cap > used ? cap - used : 0, "%s%s %u", shown ? ", " : "", hooks[best].name,
+                         hooks[best].calls);
+        if (n > 0 && used + (unsigned)n < cap) used += (unsigned)n;
+        hooks[best].calls = 0;
+        shown++;
+    }
+    for (unsigned i = 0; i < nhooks; i++) hooks[i].calls = 0;
+    return shown;
 }

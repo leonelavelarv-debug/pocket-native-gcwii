@@ -21,6 +21,20 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.44: con 0.2.43 las salidas por instrucciones de caché bajaron de ~47 millones a ~340 mil y
+  el título subió de ~5,2 a ~6 cuadros/s. Medido por fin dentro del hilo de la GPU: leer vértices
+  ~41 %, solo glDraw ~19 %, copias 12 %, uniformes 1 %. En la CPU, el punto más caliente de todas
+  las escenas (4-8 %) era AXFXReverbStdExpCallback: la reverberación por CPU, que este runtime no
+  mezcla nunca (ax.c no sube ni mezcla los buses AUX). Funciones del SDK hechas en nativo
+  (runtime/hle/hle_native.c), con ganchos nuevos que **exigen compilar sin --solo-runtime**:
+  - memcpy y memset (solo en RAM normal; si no, la del juego);
+  - 18 de PSMTX y 10 de PSVEC (mismas fórmulas que las C_MTX del SDK, en float);
+  - AXFXReverb*/Chorus*/Delay* Callback: vuelven sin hacer nada (el sonido no cambia);
+  - el escáner exige el tamaño exacto para estas funciones y el runtime comprueba el código
+    (paired singles en las de matrices, .init en memcpy/memset) antes de instalar el gancho;
+  - búsqueda de ganchos con tabla hash y línea "nativas:" en el latido con los más llamados.
+  Pendiente: el decodificador de THP (__THPHuffDecodeDCTComp*, __THPInverseDCT*) necesita un
+  JPEG propio comprobado contra el del juego, y CXReadUncompLZ para las cargas.
 - [x] 0.2.43: con 0.2.42 los búferes persistentes se activaron (0 esperas) pero el título siguió
   igual (~5 cuadros/s: gpu 85 %, lotes GL 21 %, vértices 40 %). Y la CPU también va al límite
   (dormida 10 %, VI a ~12/s de 50). Encontrado en el registro: 47 millones de dcbf/dcbi, casi 1 de

@@ -386,6 +386,17 @@ static void heartbeat(void) {
         prev_ops = ops; prev_loops = lp; prev_lines = ln;
     }
     {
+        static PnHleNativeStats prev;
+        PnHleNativeStats n = pn_hle_native_stats;
+        char top[256];
+        unsigned shown = hle_hook_report(top, sizeof top);
+        fprintf(stderr, "  nativas: matemáticas %llu | memoria %llu KiB | reverberación saltada %llu | a la del juego %llu%s%s\n",
+                (unsigned long long)(n.math_calls - prev.math_calls), (unsigned long long)((n.mem_bytes - prev.mem_bytes) >> 10),
+                (unsigned long long)(n.axfx_skipped - prev.axfx_skipped), (unsigned long long)(n.fallbacks - prev.fallbacks),
+                shown ? " | más llamados: " : "", shown ? top : "");
+        prev = n;
+    }
+    {
         /* qué dibuja la GPU en este intervalo (diferencias con el latido anterior) */
         static PnGpuStats prev;
         PnGpuStats now_s = pn_gpu_stats;

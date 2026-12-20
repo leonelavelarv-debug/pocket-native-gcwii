@@ -348,7 +348,7 @@ def load_db(path):
 def load_symbols(path):
     syms = {}
     for line in Path(path).read_text().splitlines():
-        m = re.match(r"(\S+) = \.text:0x([0-9A-Fa-f]+); // type:function size:0x([0-9A-Fa-f]+)", line)
+        m = re.match(r"(\S+) = \.(?:text|init):0x([0-9A-Fa-f]+); // type:function size:0x([0-9A-Fa-f]+)", line)
         if m:
             syms[m.group(1)] = (int(m.group(2), 16), int(m.group(3), 16))
     return syms
@@ -379,6 +379,7 @@ def sigscan(dol, db_path, us_symbols, wanted, out_conf, out_hooks, dolphin_map=N
     for w in wanted:
         if w in found or w not in us or not anchors:
             continue
+        name = w
         uaddr, usize = us[w]
         near = sorted(anchors, key=lambda t: abs(t[0] - uaddr))[:12]
         def fits(cand):
@@ -389,6 +390,8 @@ def sigscan(dol, db_path, us_symbols, wanted, out_conf, out_hooks, dolphin_map=N
                 return False
             if 4 * len(w) == usize:
                 return True
+            if name in NATIVE:  # hacerla en nativo exige la función exacta
+                return False
             last = w[usize // 4 - 1]
             return last == 0x4E800020 or last == 0x4E800420 or (last >> 26 == 18 and not last & 1)
         for _, delta in near:
@@ -413,7 +416,7 @@ def sigscan(dol, db_path, us_symbols, wanted, out_conf, out_hooks, dolphin_map=N
     print(f"sigscan: {len(funcs)} funciones, {len(matched)} reconocidas por firma, {len(anchors)} anclas")
     for w in wanted:
         print(f"  {w:20s} {'%08X' % found[w] if w in found else 'NO ENCONTRADA':>14s}  {how.get(w, '')}")
-    missing = [w for w in wanted if w not in found]
+    missing = [w for w in wanted if w not in found and w not in NATIVE]
     if missing:
         print("  Faltan funciones: en Dolphin, Símbolos > Generar símbolos desde > Base de datos de firmas,"
               " luego Guardar mapa de símbolos, y pasa el .map con --dolphin-map.")
@@ -425,6 +428,19 @@ def sigscan(dol, db_path, us_symbols, wanted, out_conf, out_hooks, dolphin_map=N
 SIGSCAN_MISSING = 3
 
 WANTED = ["OSLink", "OSLinkFixed", "OSUnlink", "KPADReadEx", "KPADRead", "WPADProbe", "KPADGetMplsStatus", "WPADControlMotor"]
+# 0.2.44: funciones que el runtime hace en nativo (runtime/hle/hle_native.c).
+# Son opcionales: si alguna no aparece, se ejecuta la del juego como siempre.
+NATIVE = ["memcpy", "memset",
+          "PSMTXIdentity", "PSMTXCopy", "PSMTXConcat", "PSMTXConcatArray", "PSMTXInverse", "PSMTXInvXpose",
+          "PSMTXRotRad", "PSMTXRotTrig", "PSMTXRotAxisRad", "PSMTXTrans", "PSMTXTransApply", "PSMTXScale",
+          "PSMTXScaleApply", "PSMTXQuat", "PSMTXMultVec", "PSMTXMultVecArray", "PSMTXMultVecSR",
+          "PSMTXMultVecArraySR",
+          "PSVECAdd", "PSVECSubtract", "PSVECScale", "PSVECNormalize", "PSVECSquareMag", "PSVECMag",
+          "PSVECDotProduct", "PSVECCrossProduct", "PSVECSquareDistance", "PSVECDistance",
+          "AXFXReverbStdExpCallback", "AXFXReverbStdExpCallbackDpl2", "AXFXReverbHiExpCallback",
+          "AXFXReverbHiExpCallbackDpl2", "AXFXChorusExpCallback", "AXFXChorusExpCallbackDpl2",
+          "AXFXDelayExpCallback", "AXFXDelayExpCallbackDpl2"]
+WANTED = WANTED + NATIVE
 
 
 def check_hooks(directory, dol):

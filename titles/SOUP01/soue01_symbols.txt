@@ -6426,3 +6426,6 @@ ConvertAddress = .text:0x804DB590; // type:function size:0x8
 GetThreadInfo = .text:0x804DB598; // type:function size:0x90
 SetUseSerialIO = .text:0x804DB628; // type:function size:0x8
 GetUseSerialIO = .text:0x804DB630; // type:function size:0x8
+# 0.2.44: funciones que el runtime hace en nativo (runtime/hle/hle_native.c)
+memcpy = .init:0x800043C4; // type:function size:0x29C
+memset = .init:0x80004714; // type:function size:0x30
