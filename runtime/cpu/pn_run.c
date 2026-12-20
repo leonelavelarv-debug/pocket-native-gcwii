@@ -458,7 +458,34 @@ static void trace_hit(const CPUState* ctx) {
         }
 }
 
+/* Llamar a una función del juego desde el runtime (p. ej. una retrollamada
+ * que el SDK haría y aquí no ocurre): se guarda el estado del CPU, se entra
+ * en addr con r3/r4 y LR apuntando a una dirección centinela, se despacha
+ * hasta volver y se restaura todo. Sin eventos ni interrupciones dentro. */
+static const PnGame* cur_game;
+#define PN_CALL_SENTINEL 0xFFFFFFF0u
+int pn_call_guest(CPUState* c, u32 addr, u32 a0, u32 a1) {
+    if (!cur_game || !addr) return 0;
+    CPUState saved = *c;
+    c->gpr[3] = a0;
+    c->gpr[4] = a1;
+    c->lr = PN_CALL_SENTINEL;
+    c->pc = addr;
+    c->exception = 0;
+    for (int n = 0; n < 200000 && c->pc != PN_CALL_SENTINEL && !c->exception; n++) {
+        u32 run_pc;
+        PnFunction fn = resolve(cur_game, c->pc, &run_pc);
+        if (!fn) break;
+        c->pc = run_pc;
+        fn(c);
+    }
+    int ok = c->pc == PN_CALL_SENTINEL;
+    *c = saved;
+    return ok;
+}
+
 PnRunResult pn_run(CPUState* ctx, const PnGame* game, volatile int* quit) {
+    cur_game = game;
     ctx->downcount = pn_events_slice();
     while (!__atomic_load_n(quit, __ATOMIC_ACQUIRE)) { /* la pone otro hilo */
         if (ctx->downcount <= 0) {

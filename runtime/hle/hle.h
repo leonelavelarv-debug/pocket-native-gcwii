@@ -17,6 +17,8 @@ int hle_load_hooks(const char* path);
 /* >= 0: módulos cargados; si no, HLE_RELS_* */
 enum { HLE_RELS_MISSING = -1, HLE_RELS_BAD = -2, HLE_RELS_NOMAP = -3 };
 int hle_load_rels(const char* path);
+/* Para las pruebas: dónde guarda KPADSetControlMplsCallback la retrollamada. */
+int hle_decode_cb_slot(uint32_t f, uint32_t* base, uint32_t* stride);
 
 /* Lo llama el código generado (parche 0002 de DolRecomp). */
 int dolrecomp_host_hook(CPUState* ctx, u32 pc);

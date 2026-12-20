@@ -21,6 +21,13 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.36: con 0.2.35 el arranque tarda ~10 s, la copia de rels.arc termina y el juego carga
+  Main2D, ObjectPack... pero se queda en negro con la máquina de estados de dPad en "activando
+  MotionPlus": KPADEnableMpls nunca llama a la retrollamada de configuración (no hay Wiimote real).
+  El KPADReadEx propio ahora la llama (canal 0, código 1 = configurada). La ranura del puntero se
+  obtiene leyendo el código de KPADSetControlMplsCallback (tras KPADGetMplsStatus) y la llamada se
+  hace con pn_call_guest (despacho anidado con LR centinela y registros restaurados). Prueba del
+  decodificador en test_wiimote
 - [x] 0.2.35: el arreglo del AI de 0.2.34 no bastaba (y frenaba el reloj): el contador de
   muestras era ciclos×frecuencia y saltaba al cambiar AISFR, así que __AI_SRC_INIT medía ~0 en vez
   de ~31.5 us y repetía. Ahora es un contador con incrementos discretos: SCRESET lo pone a cero,

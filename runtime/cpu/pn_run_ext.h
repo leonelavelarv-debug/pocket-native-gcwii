@@ -42,6 +42,9 @@ int pn_is_idle_loop(uint32_t pc); /* para las pruebas */
  * por el despachador; las retrollamadas por puntero (bctrl) y los regresos sí. */
 void pn_trace_add_range(uint32_t start, uint32_t end);
 void pn_trace_set_max(unsigned max);
+/* Ejecuta la función del juego en addr(r3=a0, r4=a1) y vuelve; el estado del
+ * CPU se restaura (solo quedan los efectos en memoria). 1 si volvió. */
+int pn_call_guest(struct CPUState* c, uint32_t addr, uint32_t a0, uint32_t a1);
 /* Rastreo en espera: los tramos solo se activan al llamar pn_trace_arm()
  * (p. ej. en la primera escritura en la NAND). */
 void pn_trace_wait_arm(void);

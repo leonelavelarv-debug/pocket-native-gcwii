@@ -22,6 +22,25 @@ int main(void) {
     CPUState c;
     memset(&c, 0, sizeof c);
     pn_cpu_attach(&c);
+
+    /* KPADSetControlMplsCallback: de su código sale dónde guarda la
+     * retrollamada (base + canal*tamaño); como lo compila el SDK */
+    {
+        static const uint32_t code[] = {
+            0x9421FFF0, 0x7C0802A6, 0x90010014, 0x93E1000C, 0x7C9F2378, /* stwu; mflr; stw; stw; mr r31,r4 */
+            0x93C10008, 0x7C7E1B78, 0x48000001,                         /* stw; mr r30,r3; bl */
+            0x1C9E0750, 0x3CA08058, 0x38A5EDCC, 0x7C852214,             /* mulli; lis; addi; add */
+            0x93E406C0, 0x48000001, 0x4E800020,                         /* stw r31,0x6C0(r4); bl; blr */
+        };
+        for (unsigned i = 0; i < sizeof code / sizeof code[0]; i++) {
+            uint8_t* p = pn_host(0x80003000u + 4u * i);
+            p[0] = (uint8_t)(code[i] >> 24); p[1] = (uint8_t)(code[i] >> 16);
+            p[2] = (uint8_t)(code[i] >> 8); p[3] = (uint8_t)code[i];
+        }
+        uint32_t base = 0, stride = 0;
+        CHECK(hle_decode_cb_slot(0x80003000u, &base, &stride));
+        CHECK(base == 0x80580000u - 0x1234u + 0x6C0u && stride == 0x750u);
+    }
     const uint64_t FRAME = 1012500u; /* 1/60 s de timebase de Wii (60.75 MHz) */
     c.timebase = FRAME;
     const uint32_t S = 0x90200000u, RES = 0x90201000u, TYPE = 0x90201004u;

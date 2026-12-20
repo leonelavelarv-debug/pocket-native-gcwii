@@ -289,6 +289,94 @@ static void fill_kpad(uint32_t a, uint64_t tb) {
 /* API de pruebas: una lectura por cuadro nominal de 60 Hz */
 void hle_fill_kpad(uint32_t a) { fill_kpad(a, 0); }
 
+/* ---- retrollamada de configuración de la MotionPlus -----------------------
+ * Skyward Sword registra con KPADSetControlMplsCallback una función que el
+ * KPAD llama cuando termina de activar la MotionPlus (código 1). Sin un
+ * Wiimote de verdad el KPAD nunca la llama y dPad se queda para siempre en
+ * "activando MotionPlus": el juego no pasa del arranque (pantalla negra).
+ * El KPADReadEx es nuestro, así que la llamamos aquí. La ranura donde el SDK
+ * guarda el puntero se saca de leer el código de KPADSetControlMplsCallback,
+ * que va justo después de KPADGetMplsStatus (gancho conocido). */
+static uint32_t mpls_get_status_addr; /* KPADGetMplsStatus del DOL */
+static int mpls_slot_state;           /* 0 sin buscar, 1 encontrada, -1 no */
+static uint32_t mpls_slot_base, mpls_slot_stride;
+
+typedef struct { int known; uint32_t a, b; int cb; } Lin; /* valor = a + b*canal */
+/* Lee el código de KPADSetControlMplsCallback(chan=r3, cb=r4) y devuelve
+ * dónde guarda cb: base + canal*stride. 0 si no se reconoce. */
+int hle_decode_cb_slot(uint32_t f, uint32_t* base, uint32_t* stride) {
+    Lin r[32];
+    memset(r, 0, sizeof r);
+    r[3].known = 1; r[3].b = 1;
+    r[4].cb = 1;
+    for (unsigned i = 0; i < 40; i++) {
+        uint32_t in = R32(f + 4u * i);
+        unsigned op = in >> 26, d = (in >> 21) & 31, a = (in >> 16) & 31, b = (in >> 11) & 31;
+        int16_t simm = (int16_t)(in & 0xFFFF);
+        if (in == 0x4E800020u) break; /* blr */
+        if (op == 15) { /* addis */
+            Lin v = {0};
+            if (a == 0) { v.known = 1; v.a = (uint32_t)simm << 16; }
+            else if (r[a].known) { v = r[a]; v.a += (uint32_t)simm << 16; }
+            r[d] = v;
+        } else if (op == 14) { /* addi */
+            Lin v = {0};
+            if (a == 0) { v.known = 1; v.a = (uint32_t)(int32_t)simm; }
+            else if (r[a].known) { v = r[a]; v.a += (uint32_t)(int32_t)simm; }
+            r[d] = v;
+        } else if (op == 7) { /* mulli */
+            Lin v = {0};
+            if (r[a].known) { v.known = 1; v.a = r[a].a * (uint32_t)(int32_t)simm; v.b = r[a].b * (uint32_t)(int32_t)simm; }
+            r[d] = v;
+        } else if (op == 31 && ((in >> 1) & 0x3FF) == 444 && d == b) { /* mr a, d */
+            r[a] = r[d];
+        } else if (op == 31 && ((in >> 1) & 0x3FF) == 266) { /* add d, a, b */
+            Lin v = {0};
+            if (r[a].known && r[b].known) { v.known = 1; v.a = r[a].a + r[b].a; v.b = r[a].b + r[b].b; }
+            r[d] = v;
+        } else if (op == 21) { /* rlwinm: solo slwi */
+            unsigned sh = b, mb = (in >> 6) & 31, me = (in >> 1) & 31;
+            Lin v = {0};
+            if (mb == 0 && me == 31 - sh && r[d].known) { v.known = 1; v.a = r[d].a << sh; v.b = r[d].b << sh; }
+            r[a] = v;
+        } else if (op == 36) { /* stw d, simm(a) */
+            if (r[d].cb && a != 0 && r[a].known && r[a].b) {
+                *base = r[a].a + (uint32_t)(int32_t)simm;
+                *stride = r[a].b;
+                return 1;
+            }
+        } else if (op == 18 && (in & 1)) { /* bl: se pierden los registros volátiles */
+            for (unsigned k = 0; k <= 12; k++) if (k != 1 && k != 2) memset(&r[k], 0, sizeof r[k]);
+        } else if (op == 32 || op == 34 || op == 40) { /* lwz/lbz/lhz: valor desconocido */
+            memset(&r[d], 0, sizeof r[d]);
+        }
+    }
+    return 0;
+}
+
+static void mpls_config_done(CPUState* c) {
+    if (mpls_slot_state == 0) {
+        mpls_slot_state = -1;
+        uint32_t f = mpls_get_status_addr ? mpls_get_status_addr + 0x10u : 0;
+        if (f && (R32(f) >> 16) == 0x9421u && hle_decode_cb_slot(f, &mpls_slot_base, &mpls_slot_stride)) {
+            mpls_slot_state = 1;
+            fprintf(stderr, "hle: KPADSetControlMplsCallback en %08X guarda la retrollamada en %08X + canal*%u\n", f,
+                    mpls_slot_base, mpls_slot_stride);
+        } else
+            fprintf(stderr, "hle: no se reconoce KPADSetControlMplsCallback (tras KPADGetMplsStatus %08X)\n",
+                    mpls_get_status_addr);
+    }
+    if (mpls_slot_state != 1) return;
+    uint32_t cb = R32(mpls_slot_base); /* canal 0 */
+    if ((cb & 0xF0000003u) != 0x80000000u) return;
+    static unsigned calls;
+    int ok = pn_call_guest(c, cb, 0, 1);
+    if (calls < 3) {
+        calls++;
+        fprintf(stderr, "hle: MotionPlus configurada: retrollamada %08X(0, 1) %s\n", cb, ok ? "hecha" : "FALLÓ");
+    }
+}
+
 /* KPADReadEx(chan, status, count, *result) / KPADRead(chan, status, count) */
 static int hle_kpad_read(CPUState* c, int ex) {
     int32_t chan = (int32_t)c->gpr[3];
@@ -306,6 +394,7 @@ static int hle_kpad_read(CPUState* c, int ex) {
     }
     fill_kpad(status, c->timebase ? c->timebase : 1);
     if (result) W32(result, 0);
+    mpls_config_done(c); /* restaura los registros: va antes de fijar r3 */
     c->gpr[3] = 1; /* una muestra por lectura, nunca más de las pedidas */
     return 1;
 }
@@ -339,12 +428,15 @@ int hle_load_hooks(const char* path) {
     char name[128];
     unsigned long addr;
     nhooks = 0;
+    mpls_get_status_addr = 0;
+    mpls_slot_state = 0;
     while (fscanf(f, "%127s %lx", name, &addr) == 2) {
         for (unsigned k = 0; k < sizeof known / sizeof known[0]; k++)
             if (!strcmp(known[k].name, name) && nhooks < 64) {
                 hooks[nhooks].pc = (uint32_t)addr;
                 hooks[nhooks].fn = known[k].fn;
                 nhooks++;
+                if (!strcmp(name, "KPADGetMplsStatus")) mpls_get_status_addr = (uint32_t)addr;
             }
     }
     fclose(f);
