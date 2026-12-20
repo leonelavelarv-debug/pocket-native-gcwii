@@ -189,64 +189,83 @@ static int pb_plausible(const uint16_t* pb) {
     return phys(bytes, 1) != NULL;
 }
 
-/* Copia de un PB en el registro (diagnóstico): las primeras voces activas */
-static void dump_pb(uint32_t addr, const uint16_t* pb, const char* why) {
-    if (st.dumps >= 4) return;
+/* Copia de un PB en el registro (diagnóstico), con su propio cupo por tipo */
+static void dump_pb(uint32_t addr, const uint16_t* pb, const char* why, unsigned* quota) {
+    if (*quota >= 2) return;
+    (*quota)++;
     st.dumps++;
     fprintf(stderr, "ax: PB %08X (%s):", addr, why);
     for (int i = 0; i < PB_WORDS; i++) fprintf(stderr, "%s%04X", i % 16 ? " " : "\n  ", pb[i]);
     fprintf(stderr, "\n");
 }
 
+/* Variante B (sin actualizaciones): desde la envolvente, todo 5 palabras antes.
+ * La prueba de 0.2.39 en Skyward Sword: TODAS las voces activas cuadraban solo
+ * así (y sonaban: pico 16369). Con la A, las "actualizaciones" se leían de la
+ * envolvente y la dirección de la muestra: miles de escrituras basura dentro del
+ * PB (puntero al siguiente incluido) y la cadena acababa en el código del juego. */
+static void to_b(uint16_t* pb, const uint16_t* raw) {
+    memcpy(pb, raw, PB_WORDS * 2);
+    for (int i = PB_WORDS - 1; i >= 58; i--) pb[i] = raw[i - 5];
+    for (int i = 53; i < 58; i++) pb[i] = 0;
+}
+static void from_b(uint16_t* out, const uint16_t* pb, const uint16_t* raw) {
+    memcpy(out, raw, PB_WORDS * 2);
+    for (int i = 0; i < 53; i++) out[i] = pb[i];
+    for (int i = 58; i < PB_WORDS; i++) out[i - 5] = pb[i];
+}
+static int layout_votes_a, layout_votes_b;
+
 static void process_pb_list(uint32_t addr) {
-    uint16_t pb[PB_WORDS], raw[PB_WORDS];
-    for (unsigned guard = 0; addr && guard < 512; guard++) {
+    static unsigned q_ok, q_bad, q_chain;
+    uint16_t pb[PB_WORDS], raw[PB_WORDS], alt[PB_WORDS];
+    for (unsigned guard = 0; addr && guard < 256; guard++) {
         uint8_t* p = phys(addr, 0x140);
         if (!p) { st.bad_addr++; return; }
-        for (int i = 0; i < PB_WORDS; i++) raw[i] = pb[i] = be16(p + 2 * i);
-        /* Variante sin actualizaciones (AXWii antiguo): todo lo que va desde la
-         * envolvente está 5 palabras antes. Se elige por voz, si cuadra mejor. */
-        int shift = 0;
-        if (pb[PB_RUNNING] && !pb_plausible(pb)) {
-            uint16_t alt[PB_WORDS];
-            memcpy(alt, raw, sizeof alt);
-            for (int i = PB_WORDS - 1; i >= 58; i--) alt[i] = raw[i - 5];
-            for (int i = 53; i < 58; i++) alt[i] = 0;
-            if (pb_plausible(alt)) { memcpy(pb, alt, sizeof pb); shift = 5; st.shifted++; }
-            else {
-                /* ninguna distribución cuadra: no se toca (antes se paraba la voz) */
-                st.implausible++;
-                dump_pb(addr, raw, "voz activa que no cuadra");
-                st.voices++;
-                addr = (uint32_t)raw[PB_NEXT_HI] << 16 | raw[PB_NEXT_LO];
-                continue;
-            }
-        } else if (pb[PB_RUNNING] && st.dumps < 2) {
-            dump_pb(addr, raw, "voz activa");
-        }
-        uint32_t upd_addr = (uint32_t)pb[PB_UPD_HI] << 16 | pb[PB_UPD_LO];
-        uint16_t nupd[3] = {pb[PB_UPD_NUM], pb[PB_UPD_NUM + 1], pb[PB_UPD_NUM + 2]};
-        unsigned upd_i = 0;
-        for (int ms = 0; ms < 3; ms++) {
-            const uint8_t* u = nupd[ms] ? phys(upd_addr + upd_i * 4u, nupd[ms] * 4u) : NULL;
-            if (u)
-                for (unsigned k = 0; k < nupd[ms]; k++) {
-                    uint16_t off = be16(u + 4 * k), val = be16(u + 4 * k + 2);
-                    if (off < PB_WORDS) pb[off] = val;
-                }
-            upd_i += nupd[ms];
-            process_voice(pb, ms);
-        }
-        if (shift) { /* devolver a su sitio */
-            uint16_t back[PB_WORDS];
-            memcpy(back, raw, sizeof back);
-            for (int i = 0; i < 53; i++) back[i] = pb[i];
-            for (int i = 58; i < PB_WORDS; i++) back[i - 5] = pb[i];
-            memcpy(pb, back, sizeof pb);
-        }
-        for (int i = 0; i < PB_WORDS; i++) put16(p + 2 * i, pb[i]);
+        for (int i = 0; i < PB_WORDS; i++) raw[i] = be16(p + 2 * i);
         st.voices++;
-        addr = (uint32_t)pb[PB_NEXT_HI] << 16 | pb[PB_NEXT_LO];
+        uint32_t next = (uint32_t)raw[PB_NEXT_HI] << 16 | raw[PB_NEXT_LO];
+        /* "running" solo vale 0 o 1: otra cosa no es un PB (cadena rota) */
+        if (raw[PB_RUNNING] > 1) {
+            st.bad_chain++;
+            dump_pb(addr, raw, "fuera de la cadena: no parece un PB", &q_chain);
+            return;
+        }
+        if (!raw[PB_RUNNING]) { addr = next; continue; } /* parada: nada que hacer ni escribir */
+        /* distribución: la que más voces ha hecho cuadrar (B al empezar) */
+        int use_b = layout_votes_b >= layout_votes_a;
+        int ok;
+        if (use_b) { to_b(pb, raw); ok = pb_plausible(pb); if (!ok) { memcpy(alt, raw, sizeof alt); if (pb_plausible(alt)) { memcpy(pb, alt, sizeof pb); use_b = 0; ok = 1; } } }
+        else { memcpy(pb, raw, sizeof pb); ok = pb_plausible(pb); if (!ok) { to_b(alt, raw); if (pb_plausible(alt)) { memcpy(pb, alt, sizeof pb); use_b = 1; ok = 1; } } }
+        if (!ok) {
+            st.implausible++;
+            dump_pb(addr, raw, "voz activa que no cuadra", &q_bad);
+            addr = next;
+            continue; /* no se toca */
+        }
+        if (use_b) { layout_votes_b++; st.shifted++; } else layout_votes_a++;
+        dump_pb(addr, raw, use_b ? "voz activa, variante B" : "voz activa, variante A", &q_ok);
+        if (!use_b) {
+            uint32_t upd_addr = (uint32_t)pb[PB_UPD_HI] << 16 | pb[PB_UPD_LO];
+            uint16_t nupd[3] = {pb[PB_UPD_NUM], pb[PB_UPD_NUM + 1], pb[PB_UPD_NUM + 2]};
+            unsigned upd_i = 0;
+            for (int ms = 0; ms < 3; ms++) {
+                const uint8_t* u = nupd[ms] && nupd[ms] < 64 ? phys(upd_addr + upd_i * 4u, nupd[ms] * 4u) : NULL;
+                if (u)
+                    for (unsigned k = 0; k < nupd[ms]; k++) {
+                        uint16_t off = be16(u + 4 * k), val = be16(u + 4 * k + 2);
+                        if (off >= 4 && off < PB_WORDS) pb[off] = val; /* nunca los punteros */
+                    }
+                upd_i += nupd[ms];
+                process_voice(pb, ms);
+            }
+            for (int i = 0; i < PB_WORDS; i++) put16(p + 2 * i, pb[i]);
+        } else {
+            for (int ms = 0; ms < 3; ms++) process_voice(pb, ms);
+            from_b(alt, pb, raw);
+            for (int i = 0; i < PB_WORDS; i++) put16(p + 2 * i, alt[i]);
+        }
+        addr = next;
     }
 }
 
@@ -338,6 +357,7 @@ int ax_run_list(uint32_t addr, uint32_t words) {
 }
 
 void ax_reset(void) {
+    layout_votes_a = layout_votes_b = 0;
     memset(mix_l, 0, sizeof mix_l);
     memset(mix_r, 0, sizeof mix_r);
     last_main_volume = 0x8000;

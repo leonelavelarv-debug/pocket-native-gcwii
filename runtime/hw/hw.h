@@ -66,6 +66,8 @@ uint32_t disc_tmd_ios(void); /* IOS del TMD de la partición; 0 si no hay */
 extern unsigned long long pn_lc_dma_count; /* DMA de la caché bloqueada hechos */
 extern unsigned long long pn_lc_dma_in, pn_lc_dma_out_n; /* RAM->caché; caché->RAM (desde el último latido) */
 extern uint32_t pn_lc_dma_lo, pn_lc_dma_hi;              /* destinos caché->RAM (físicos) en ese tramo */
+extern unsigned long long pn_lc_dma_zero;                /* caché->RAM con el origen todo a cero */
+extern uint32_t pn_lc_dma_mb[0x140];                     /* caché->RAM por MiB físico de destino */
 extern unsigned long long disc_reads, disc_bytes; /* lecturas del disco y bytes (diagnóstico) */
 int64_t disc_extent(uint64_t off); /* tamaño del archivo que empieza en off; -1 si no se sabe */
 

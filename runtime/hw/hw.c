@@ -75,6 +75,8 @@ static int main_ram_ok(uint32_t a, uint32_t n);
 unsigned long long pn_lc_dma_count;
 unsigned long long pn_lc_dma_in, pn_lc_dma_out_n; /* por dirección; out_n y lo/hi se ponen a 0 desde fuera */
 uint32_t pn_lc_dma_lo, pn_lc_dma_hi;
+unsigned long long pn_lc_dma_zero;  /* caché->RAM con el bloque de origen todo a cero */
+uint32_t pn_lc_dma_mb[0x140];      /* caché->RAM por MiB físico de destino */
 static u32 spr_read(CPUState* c, u16 spr, u32 cia) {
     (void)cia;
     if (spr == 22) return dec_at(current_cycles(c));
@@ -107,6 +109,13 @@ static void spr_write(CPUState* c, u16 spr, u32 v, u32 cia) {
         if (lcc >= PN_L2C_BASE && lcc - PN_L2C_BASE + n <= PN_L2C_SIZE && main_ram_ok(mem, n)) {
             if (v & 0x10u) { memcpy(pn_host(lc), pn_host(mem), n); pn_lc_dma_in++; } /* LD: RAM -> caché */
             else {
+                /* diagnóstico: ¿la caché bloqueada tenía datos (no todo ceros)? y a qué MiB va */
+                const uint8_t* src = pn_host(lc);
+                int nonzero = 0;
+                for (uint32_t k = 0; k < n; k += 4) if (src[k] | src[k + 1] | src[k + 2] | src[k + 3]) { nonzero = 1; break; }
+                if (!nonzero) pn_lc_dma_zero++;
+                uint32_t mb = (mem & 0x3FFFFFFFu) >> 20;
+                if (mb < 0x140u) pn_lc_dma_mb[mb]++;
                 memcpy(pn_host(mem), pn_host(lc), n);
                 uint32_t m = mem & 0x3FFFFFFFu;
                 if (!pn_lc_dma_out_n++ || m < pn_lc_dma_lo) pn_lc_dma_lo = m;

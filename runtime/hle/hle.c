@@ -454,10 +454,10 @@ static void ex_watch(CPUState* c) {
     static unsigned lines;
     if (lines >= 60) return;
     const uint8_t* e = pn_host(ex_base);
-    static const uint8_t offs[] = {0x24, 0x30, 0x40, 0x47, 0x48, 0x4E, 0x52, 0x54, 0x55, 0x56, 0x57, 0x5B};
+    static const uint8_t offs[] = {0x24, 0x30, 0x40, 0x47, 0x4E, 0x52, 0x54, 0x55, 0x56, 0x57, 0x5B};
     int changed = !have;
     for (unsigned k = 0; k < sizeof offs; k++)
-        if (memcmp(last + offs[k], e + offs[k], 4) != 0) changed = 1;
+        if (memcmp(last + offs[k], e + offs[k], offs[k] <= 0x40 ? 4u : 1u) != 0) changed = 1;
     if (!changed) return;
     memcpy(last, e, sizeof last);
     have = 1;

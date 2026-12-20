@@ -404,12 +404,13 @@ static void heartbeat(void) {
             AxStats an = *(volatile const AxStats*)ax_stats();
             unsigned q = audio ? SDL_GetQueuedAudioSize(audio) : 0;
             fprintf(stderr, "  audio: listas AX %llu | voces %llu (ms %llu) | muestras %llu | terminadas %llu"
-                            " | pico %d | salidas %llu | malas %llu | sin act. %llu | no cuadran %llu | a SDL %llu cuadros (descartados %llu) | cola %u ms\n",
+                            " | pico %d | salidas %llu | malas %llu | sin act. %llu | no cuadran %llu | cadena rota %llu | a SDL %llu cuadros (descartados %llu) | cola %u ms\n",
                     (unsigned long long)(an.lists - ap.lists), (unsigned long long)(an.voices - ap.voices),
                     (unsigned long long)(an.voice_ms - ap.voice_ms), (unsigned long long)(an.samples - ap.samples),
                     (unsigned long long)(an.ended - ap.ended), (int)an.peak, (unsigned long long)(an.outputs - ap.outputs),
                     (unsigned long long)(an.bad_addr + an.unknown - ap.bad_addr - ap.unknown),
                     (unsigned long long)(an.shifted - ap.shifted), (unsigned long long)(an.implausible - ap.implausible),
+                    (unsigned long long)(an.bad_chain - ap.bad_chain),
                     audio_frames_in - in0, audio_frames_dropped - drop0, audio_freq ? q / 4u * 1000u / (unsigned)audio_freq : 0u);
             ((AxStats*)ax_stats())->peak = 0;
             /* vídeo THP: el decodificador deja cada cuadro en la caché bloqueada y lo
@@ -418,10 +419,24 @@ static void heartbeat(void) {
             char tx[900];
             gx_debug_textures(tx, sizeof tx);
             unsigned long long out_n = pn_lc_dma_out_n, lin = pn_lc_dma_in;
-            if (out_n || lin != lin0 || tx[0])
-                fprintf(stderr, "  vídeo: DMA caché->RAM %llu [%08X-%08X] RAM->caché %llu | I8 grandes:%s\n", out_n,
-                        (unsigned)pn_lc_dma_lo, (unsigned)pn_lc_dma_hi, lin - lin0, tx[0] ? tx : " ninguna");
-            pn_lc_dma_out_n = 0; pn_lc_dma_lo = pn_lc_dma_hi = 0;
+            if (out_n || lin != lin0 || tx[0]) {
+                /* los 4 MiB de destino con más copias */
+                char mbs[160];
+                int at = 0;
+                for (int k = 0; k < 4; k++) {
+                    unsigned best = 0, bi = 0;
+                    for (unsigned i = 0; i < 0x140u; i++) if (pn_lc_dma_mb[i] > best) { best = pn_lc_dma_mb[i]; bi = i; }
+                    if (!best) break;
+                    at += snprintf(mbs + at, sizeof mbs - (size_t)at, " %03X:%u", bi, best);
+                    pn_lc_dma_mb[bi] = 0;
+                }
+                mbs[at] = 0;
+                memset(pn_lc_dma_mb, 0, sizeof pn_lc_dma_mb);
+                fprintf(stderr, "  vídeo: DMA caché->RAM %llu [%08X-%08X] (origen a cero %llu; por MiB:%s) RAM->caché %llu"
+                                " | I8 grandes:%s\n", out_n, (unsigned)pn_lc_dma_lo, (unsigned)pn_lc_dma_hi,
+                        pn_lc_dma_zero, mbs, lin - lin0, tx[0] ? tx : " ninguna");
+            }
+            pn_lc_dma_out_n = 0; pn_lc_dma_lo = pn_lc_dma_hi = 0; pn_lc_dma_zero = 0;
             lin0 = lin;
             ap = an;
             in0 = audio_frames_in; drop0 = audio_frames_dropped;

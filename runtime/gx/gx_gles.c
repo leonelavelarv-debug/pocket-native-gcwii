@@ -962,6 +962,21 @@ static void gles_efb_copy(void) {
         glDisable(GL_SCISSOR_TEST);
         glBlitFramebuffer((GLint)(sx * s), (GLint)(sy * s), (GLint)((sx + sw) * s), (GLint)((sy + sh) * s),
                           0, 0, (GLint)(tw * s), (GLint)(th * s), GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        /* EFB sin alfa (RGB8_Z24, el habitual): el hardware lee alfa = 255. El
+         * canal alfa de nuestro EFB guarda lo que quedó de un formato con alfa
+         * (a menudo 0) y la textura copiada salía transparente: al devolver al
+         * EFB la zona guardada (Skyward Sword lo hace con la zona de trabajo
+         * del resplandor en 336,224) no se pintaba nada y quedaba el rectángulo
+         * negro. Se fuerza alfa = 1 en la copia. */
+        if (GX_BITS(gx.bp[0x43], 0, 3) != 1) {
+            glBindFramebuffer(GL_FRAMEBUFFER, copy_fbo);
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+            glClearColor(0.f, 0.f, 0.f, 1.f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            pn_gpu_stats.efb_alpha_fixes++;
+            gx.dirty |= GX_DIRTY_PE; /* la máscara de color vuelve con el siguiente dibujo */
+        }
         glBindFramebuffer(GL_FRAMEBUFFER, efb_fbo);
         gx.dirty |= GX_DIRTY_SCISSOR | GX_DIRTY_TEXTURES;
         /* efb_copy_to_ram (fase 2): glReadPixels a un PBO y codificar al

@@ -21,6 +21,20 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.40: la prueba de 0.2.39 dio:
+  - ¡calibración de MotionPlus terminada! (m_ex encontrado por el byte que cambia la retrollamada)
+  - audio: todas las voces activas cuadraban solo con la variante B (sin actualizaciones) y
+    sonaban (pico 16369), pero con la A se leían "actualizaciones" de la envolvente y la
+    dirección de la muestra: miles de escrituras basura dentro de los PB, la cadena terminaba
+    en el código del juego (PB en 0000D9A0 con instrucciones PowerPC). Ahora: B por defecto (gana
+    la que más voces hace cuadrar), las actualizaciones nunca tocan los punteros, un PB con
+    "running" distinto de 0/1 corta la cadena y los PB parados no se reescriben.
+  - rectángulo negro: el rastro del cuadro 1000 muestra que el juego guarda la zona 336,224
+    (272x232) en una textura, la usa de borrador para el resplandor y la devuelve dibujando esa
+    textura. Con el EFB sin alfa (RGB8_Z24) el hardware lee alfa = 255, pero nuestra copia
+    llevaba el alfa viejo (0): la devolución no pintaba nada. Ahora las copias fuerzan alfa = 1.
+  - vídeo: los planos Y quedan en 0 y U/V en 128 (negro) aunque hay DMA de la caché bloqueada;
+    nueva información: DMA con origen todo a cero y destinos por MiB.
 - [x] 0.2.39: la prueba de 0.2.38 dio: calibración que sigue fallando ("no se encontró
   dPad::ex_c::m_ex"), silencio (unas 17 voces activas pero 0 muestras leídas) y vídeo con los
   planos Y/U/V en RAM sin cambios (subidas 0).
