@@ -21,6 +21,12 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.34: el arranque pasaba ~35 s sin cuadros en __AI_SRC_INIT (AIInit): espera a que cambie
+  el contador de muestras del AI y mide con OSGetTime; el salto de reloj del bucle ocioso llegaba
+  hasta el siguiente VI y las medidas nunca cuadraban. Con AICR.PSTAT, el siguiente incremento
+  del contador es un evento (prueba en test_hw_wii). Rastreo en espera: "tras-nand" en
+  rastreo.txt activa los tramos en la primera escritura en la NAND (el de 0.2.33 gastó sus 400
+  líneas en el arranque)
 - [x] 0.2.33: el IPC está limpio (151 órdenes, 148 entregas: las 3 que faltan son las retenidas
   de siempre) y tras la segunda escritura de rels.arc (11.9 MB, debería ir en ~46 trozos) el PPC
   no vuelve a pedir nada. Rastreo del despachador por tramos de direcciones (data/<id>/rastreo.txt,

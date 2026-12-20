@@ -142,6 +142,25 @@ int main(void) {
         CHECK(cpu.timebase - tb1 <= 4000u / 12u + 1u);
     }
 
+    /* __AI_SRC_INIT: con AICR.PSTAT, el bucle que espera a que cambie el
+     * contador de muestras (0xCD006C08) salta solo hasta el siguiente
+     * incremento (48 kHz: ~15 k ciclos, ~1.3 k de timebase), no hasta el VI */
+    {
+        u32 aicr = pn_r32(&cpu, 0xCD006C00u);
+        pn_w32(&cpu, 0xCD006C00u, aicr | 0x03);                /* PSTAT, 48 kHz */
+        u32 s0 = pn_r32(&cpu, 0xCD006C08u);
+        uint64_t tb0 = cpu.timebase;
+        cpu.downcount = 0;
+        (void)pn_events_slice();
+        cpu.downcount = 0;
+        pn_events_idle(&cpu);
+        pn_events_advance(&cpu);
+        u32 s1 = pn_r32(&cpu, 0xCD006C08u);
+        CHECK(s1 == s0 + 1u || s1 == s0 + 2u);
+        CHECK(cpu.timebase - tb0 < 4000u);
+        pn_w32(&cpu, 0xCD006C00u, aicr);
+    }
+
     /* __OSInitAudioSystem (SDK de Wii): reset, dos DMA de ARAM esperando ARINT
      * y un correo al quitar HALT. Antes ARINT no llegaba: bucle infinito
      * (SOUP01 en 803A4958). */

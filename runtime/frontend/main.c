@@ -579,16 +579,27 @@ int main(int argc, char** argv) {
         /* rastreo.txt: tramos "INICIO FIN" en hexadecimal, uno por línea */
         snprintf(path, sizeof path, "%s/rastreo.txt", data);
         FILE* tf = fopen(path, "r");
+        int trace_after_nand = 0;
         if (tf) {
             char ln[128];
             while (fgets(ln, sizeof ln, tf)) {
                 unsigned a0, b0;
+                if (!strncmp(ln, "tras-nand", 9)) {
+                    /* empezar en la primera escritura en la NAND */
+                    trace_after_nand = 1;
+                    continue;
+                }
                 if (sscanf(ln, "%x %x", &a0, &b0) == 2) {
                     pn_trace_add_range(a0, b0);
                     fprintf(stderr, "rastreo: tramo %08X-%08X\n", a0, b0);
                 }
             }
             fclose(tf);
+            if (trace_after_nand) {
+                pn_trace_wait_arm();
+                ios_on_nand_write = pn_trace_arm;
+                fprintf(stderr, "rastreo: espera a la primera escritura en la NAND\n");
+            }
         }
     }
     if (gx_gles_init(&gc)) return 1;

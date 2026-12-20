@@ -42,6 +42,10 @@ int pn_is_idle_loop(uint32_t pc); /* para las pruebas */
  * por el despachador; las retrollamadas por puntero (bctrl) y los regresos sí. */
 void pn_trace_add_range(uint32_t start, uint32_t end);
 void pn_trace_set_max(unsigned max);
+/* Rastreo en espera: los tramos solo se activan al llamar pn_trace_arm()
+ * (p. ej. en la primera escritura en la NAND). */
+void pn_trace_wait_arm(void);
+void pn_trace_arm(void);
 
 #ifdef __cplusplus
 }

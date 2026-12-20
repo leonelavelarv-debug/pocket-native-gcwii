@@ -688,6 +688,7 @@ static int handle_req(uint32_t a);
 /* Registro de las primeras peticiones al IOS: qué abre el juego, qué ioctl
  * usa y qué se le contesta. Es lo primero que mirar cuando el SDK se rinde
  * (reinicio, OSFatal) sin decir por qué. */
+void (*ios_on_nand_write)(void);
 static unsigned trace_left = 160;
 static int handle(uint32_t a) {
     uint32_t cmd = R32(a), fdn = R32(a + 8);
@@ -744,7 +745,11 @@ static int handle(uint32_t a) {
     }
     if (nwhat[0] && !strncmp(nwhat, "escribe", 7)) {
         static int armed;
-        if (!armed) { armed = 1; ipc_focus = 300; }
+        if (!armed) {
+            armed = 1;
+            ipc_focus = 300;
+            if (ios_on_nand_write) ios_on_nand_write();
+        }
     }
     if (nwhat[0]) {
         nand_ops_left--;

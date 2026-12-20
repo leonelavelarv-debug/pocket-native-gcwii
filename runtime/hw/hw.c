@@ -170,12 +170,24 @@ static uint64_t fifo_dl_bytes; /* bytes de listas de dibujo guardados en RAM */
 static int idle_pending;
 static uint64_t pe_finishes, idle_blocked_count;
 void pn_events_idle(CPUState* ctx) { (void)ctx; idle_pending = 1; }
+static unsigned ai_stream_rate(void);
 static uint64_t next_event(void) {
     uint64_t next = next_vi;
     if (next_ai && next_ai < next) next = next_ai;
     if (dec_armed && !(dec_at(cycles) & 0x80000000u)) {
         uint64_t at = dec_deadline();
         if (at < next) next = at;
+    }
+    if (rd32(B_AI, 0x00) & 1) {
+        /* Con el contador de muestras andando (AICR.PSTAT), el siguiente
+         * incremento también es un evento. __AI_SRC_INIT espera en un bucle a
+         * que el contador cambie y mide con OSGetTime cuánto tardó: si el
+         * reloj saltaba hasta el siguiente VI, las medidas salían mal y lo
+         * repetía ~35 s en cada arranque de Skyward Sword. */
+        uint64_t hz = (uint64_t)cfg.cpu_hz, rate = ai_stream_rate();
+        uint64_t n = cycles * rate / hz;
+        uint64_t at = ((n + 1) * hz + rate - 1) / rate;
+        if (at > cycles && at < next) next = at;
     }
     return next;
 }

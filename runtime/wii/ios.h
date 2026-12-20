@@ -22,6 +22,7 @@ int ios_tick(void);
 int ios_irq_pending(void);
 int ios_busy(void); /* respuestas o eventos pendientes */
 void ios_debug_line(char* out, size_t n); /* estado de IPC para el latido */
+extern void (*ios_on_nand_write)(void); /* se llama en la primera escritura en la NAND */
 
 /* Para las pruebas: crea el SYSCONF por defecto en memoria. */
 int ios_sysconf_valid(const uint8_t* b, size_t size); /* lo aceptaría el SDK */

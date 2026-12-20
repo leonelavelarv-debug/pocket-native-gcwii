@@ -431,6 +431,17 @@ void pn_trace_add_range(uint32_t start, uint32_t end) {
     if (trace_nranges < 16 && end > start) { trace_ranges[trace_nranges].a = start; trace_ranges[trace_nranges++].b = end; }
 }
 void pn_trace_set_max(unsigned max) { trace_left = max; }
+static unsigned trace_pending; /* tramos guardados hasta pn_trace_arm */
+void pn_trace_wait_arm(void) {
+    if (trace_nranges) { trace_pending = trace_nranges; trace_nranges = 0; }
+}
+void pn_trace_arm(void) {
+    if (trace_pending) {
+        trace_nranges = trace_pending;
+        trace_pending = 0;
+        fprintf(stderr, "rastreo: activado\n");
+    }
+}
 static void trace_hit(const CPUState* ctx) {
     u32 pc = ctx->pc & PN_CANON_MASK;
     for (unsigned i = 0; i < trace_nranges; i++)
