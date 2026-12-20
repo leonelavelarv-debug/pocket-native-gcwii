@@ -425,6 +425,28 @@ static void log_exception(const CPUState* ctx) {
             seen[kind] == 4u ? " (no se registran más de este tipo)" : "");
 }
 
+static struct { uint32_t a, b; } trace_ranges[16];
+static unsigned trace_nranges, trace_left = 400;
+void pn_trace_add_range(uint32_t start, uint32_t end) {
+    if (trace_nranges < 16 && end > start) { trace_ranges[trace_nranges].a = start; trace_ranges[trace_nranges++].b = end; }
+}
+void pn_trace_set_max(unsigned max) { trace_left = max; }
+static void trace_hit(const CPUState* ctx) {
+    u32 pc = ctx->pc & PN_CANON_MASK;
+    for (unsigned i = 0; i < trace_nranges; i++)
+        if (pc >= (trace_ranges[i].a & PN_CANON_MASK) && pc < (trace_ranges[i].b & PN_CANON_MASK)) {
+            const u8* t = pn_host(0x800000E4u);
+            u32 thr = ((u32)t[0] << 24) | ((u32)t[1] << 16) | ((u32)t[2] << 8) | t[3];
+            fprintf(stderr, "rastreo: pc %08X lr %08X r3 %08X r4 %08X r5 %08X r6 %08X hilo %08X\n", ctx->pc, ctx->lr,
+                    ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6], thr);
+            if (--trace_left == 0) {
+                trace_nranges = 0;
+                fprintf(stderr, "rastreo: (límite de líneas)\n");
+            }
+            return;
+        }
+}
+
 PnRunResult pn_run(CPUState* ctx, const PnGame* game, volatile int* quit) {
     ctx->downcount = pn_events_slice();
     while (!__atomic_load_n(quit, __ATOMIC_ACQUIRE)) { /* la pone otro hilo */
@@ -439,6 +461,7 @@ PnRunResult pn_run(CPUState* ctx, const PnGame* game, volatile int* quit) {
             pn_run_stats.dispatches++;
             continue;
         }
+        if (__builtin_expect(trace_nranges != 0, 0)) trace_hit(ctx);
         u32 run_pc;
         PnFunction fn = resolve(game, ctx->pc, &run_pc);
         pn_run_stats.dispatches++;

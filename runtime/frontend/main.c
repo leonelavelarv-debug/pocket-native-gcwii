@@ -575,6 +575,22 @@ int main(int argc, char** argv) {
     PnGlesConfig gc = {.screen_w = w, .screen_h = h, .efb_scale = scale, .texture_cache_mb = 96, .present = present};
     if (data) { snprintf(path, sizeof path, "%s/shaders", data); gc.shader_cache_dir = strdup(path); }
     if (data) gc.capture_dir = strdup(data);
+    if (data) {
+        /* rastreo.txt: tramos "INICIO FIN" en hexadecimal, uno por línea */
+        snprintf(path, sizeof path, "%s/rastreo.txt", data);
+        FILE* tf = fopen(path, "r");
+        if (tf) {
+            char ln[128];
+            while (fgets(ln, sizeof ln, tf)) {
+                unsigned a0, b0;
+                if (sscanf(ln, "%x %x", &a0, &b0) == 2) {
+                    pn_trace_add_range(a0, b0);
+                    fprintf(stderr, "rastreo: tramo %08X-%08X\n", a0, b0);
+                }
+            }
+            fclose(tf);
+        }
+    }
     if (gx_gles_init(&gc)) return 1;
     gles = gx_gles_backend();
     bridge = *gles;

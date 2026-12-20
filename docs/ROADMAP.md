@@ -21,6 +21,11 @@ Las fases siguientes están ordenadas por lo que más bloquea.
 - [x] IOS por IPC: acuse y respuesta, /dev/di, /dev/fs + NAND, /dev/es, /dev/stm, SYSCONF y setting.txt
 - [x] ganchos de DolRecomp (parche 0002) para funciones del SDK hechas por el runtime
 - [x] RELs en dirección fija: rels.arc (U8/Yaz0) -> DolRecomp -> rels.bin reubicado -> OSLink/OSUnlink en HLE
+- [x] 0.2.33: el IPC está limpio (151 órdenes, 148 entregas: las 3 que faltan son las retenidas
+  de siempre) y tras la segunda escritura de rels.arc (11.9 MB, debería ir en ~46 trozos) el PPC
+  no vuelve a pedir nada. Rastreo del despachador por tramos de direcciones (data/<id>/rastreo.txt,
+  "INICIO FIN" en hexadecimal): pc, lr, r3-r6 e hilo en cada entrada, hasta 400 líneas, para
+  seguir las retrollamadas de dDyl (nandCallback/dvdCallback)
 - [x] 0.2.32: con 0.2.31 la copia de rels.arc sigue parándose tras dos escrituras (secuenciales:
   lectura de disco, escritura, lectura, escritura) y el juego bajó a ~6 cuadros/s. Entrega de
   respuestas como Dolphin (IsReady): solo con Y1, Y2 y la bandera de IPC limpios. Latido con el

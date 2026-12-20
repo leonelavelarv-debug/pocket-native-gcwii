@@ -36,6 +36,13 @@ void pn_events_idle(struct CPUState* ctx);
 extern uint64_t pn_idle_skips;
 int pn_is_idle_loop(uint32_t pc); /* para las pruebas */
 
+/* Rastreo de diagnóstico: cada vez que el despachador entra en una dirección
+ * dentro de alguno de los tramos [ini, fin), escribe pc, lr, r3-r6 y el hilo
+ * actual (hasta max líneas). Las llamadas directas entre funciones no pasan
+ * por el despachador; las retrollamadas por puntero (bctrl) y los regresos sí. */
+void pn_trace_add_range(uint32_t start, uint32_t end);
+void pn_trace_set_max(unsigned max);
+
 #ifdef __cplusplus
 }
 #endif
